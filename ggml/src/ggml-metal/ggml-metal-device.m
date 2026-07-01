@@ -354,7 +354,9 @@ static bool ggml_metal_library_compile_all(
             @autoreleasepool {
                 MTLCompileOptions * options = [MTLCompileOptions new];
                 options.preprocessorMacros = prep;
-                ggml_metal_compile_options_set_lang(options, ggml_metal_device_get_props(res->dev)->has_tensor);
+                options.optimizationLevel = MTLLibraryOptimizationLevelSize;
+                options.mathMode = MTLMathModeFast;
+                options.languageVersion = MTLLanguageVersion4_0;
 
                 lib = [device newLibraryWithSource:src options:options error:&error];
 
@@ -632,7 +634,9 @@ ggml_metal_library_t ggml_metal_library_init_from_source(ggml_metal_device_t dev
 
         MTLCompileOptions * options = [MTLCompileOptions new];
         options.preprocessorMacros = prep;
-        ggml_metal_compile_options_set_lang(options, ggml_metal_device_get_props(dev)->has_tensor);
+        options.optimizationLevel = MTLLibraryOptimizationLevelSize;
+        options.mathMode = MTLMathModeFast;
+        options.languageVersion = MTLLanguageVersion4_0;
 
         library = [device newLibraryWithSource:src options:options error:&error];
         if (error) {
