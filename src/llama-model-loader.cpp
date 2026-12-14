@@ -1848,6 +1848,45 @@ bool llama_model_loader::load_all_data(
         tensors.push_back(cur);
     }
 
+    // repair corrupt weight rows (a corrupt model file): a quantized block with a non-finite
+    // scale, or a float value that is non-finite or absurdly large, marks its row as garbage
+    // and the row is zeroed. otherwise the forward pass goes NaN (all-NaN logits, the sampler
+    // then repeats token 0)
+    // skipped under --check-tensors, where the validation below reports the corruption instead
+    if (!check_tensors) {
+        size_t n_sanitized = 0;
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            const bool is_float = t->type == GGML_TYPE_BF16 || t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_F32 ||
+                                  t->type == GGML_TYPE_F64  || t->type == GGML_TYPE_F8_E4M3;
+            if (!ggml_is_quantized(t->type) && !is_float) {
+                continue;
+            }
+
+            // host buffers directly, mmap-backed ones through the mapping (private+writable,
+            // so the repair never touches the file)
+            uint8_t * data = nullptr;
+            if (t->data != nullptr && ggml_backend_buffer_is_host(t->buffer)) {
+                data = (uint8_t *) t->data;
+            } else if (use_mmap) {
+                const auto * weight = get_weight(ggml_get_name(t));
+                if (weight != nullptr) {
+                    data = (uint8_t *) mappings.at(weight->idx)->addr() + weight->offs;
+                }
+            }
+            if (data == nullptr) {
+                continue;
+            }
+
+            const size_t n = ggml_sanitize_row_data(t->type, data, ggml_nbytes(t), t->ne[0]);
+            if (n > 0) {
+                n_sanitized += n;
+            }
+        }
+        if (n_sanitized > 0) {
+            LLAMA_LOG_WARN("%s: model file may be corrupt: repaired %zu row(s)\n", __func__, n_sanitized);
+        }
+    }
+
     // without mmap, tensors in non-host buffers are staged through a temporary buffer sized like the tensor
     // load them biggest-first so the largest staging buffer is allocated while the fewest weights are resident
     if (!use_mmap) {

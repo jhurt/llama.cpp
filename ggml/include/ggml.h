@@ -651,6 +651,11 @@ extern "C" {
 
     GGML_API bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbytes);
 
+    // zero out corrupt rows of a tensor: a quantized block with a non-finite scale, or a float
+    // value that is non-finite or absurdly large, marks its whole row as garbage
+    // returns the number of repaired rows
+    GGML_API size_t ggml_sanitize_row_data(enum ggml_type type, void * data, size_t nbytes, size_t n_per_row);
+
     // main
 
     GGML_API struct ggml_context * ggml_init (struct ggml_init_params params);

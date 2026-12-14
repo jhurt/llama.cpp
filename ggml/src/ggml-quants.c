@@ -5770,3 +5770,81 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
 
     return true;
 }
+
+// a value that no trained weight can reach; corrupt rows hold random BF16 up to ~1e38
+#define GGML_SANITIZE_MAX 1e10f
+// the same bound as an exponent threshold for BF16: (v & 0x7f80) > 0x5000 is |x| > 2^33
+#define GGML_SANITIZE_BF16_MAX_EXP 0x5000
+
+// zero out corrupt rows of a tensor: a quantized block whose scale is not finite, or a float
+// element that is non-finite or absurdly large, marks its whole row as garbage
+// (a zeroed row contributes zeros instead of NaN)
+// returns the number of repaired rows
+size_t ggml_sanitize_row_data(enum ggml_type type, void * data, size_t nbytes, size_t n_per_row) {
+    if (type < 0 || type >= GGML_TYPE_COUNT) {
+        return 0;
+    }
+
+    const size_t tsz = ggml_type_size(type);
+    if (tsz == 0 || nbytes % tsz != 0) {
+        return 0;
+    }
+
+    const size_t n_elem = nbytes/tsz;
+    const size_t row_len = n_per_row == 0 ? n_elem : n_per_row;
+    if (row_len == 0 || n_elem % row_len != 0) {
+        return 0;
+    }
+
+    const size_t n_rows = n_elem/row_len;
+    const size_t row_bytes = row_len*tsz;
+
+    size_t n_fixed = 0;
+
+    for (size_t r = 0; r < n_rows; ++r) {
+        uint8_t * row = (uint8_t *) data + r*row_bytes;
+        bool bad = false;
+
+        switch (type) {
+            case GGML_TYPE_BF16:
+                {
+                    const uint16_t * q = (const uint16_t *) row;
+                    for (size_t i = 0; i < row_len; ++i) {
+                        if ((q[i] & 0x7f80) == 0x7f80 || (q[i] & 0x7f80) > GGML_SANITIZE_BF16_MAX_EXP) { bad = true; break; }
+                    }
+                } break;
+            case GGML_TYPE_F16:
+                {
+                    const ggml_fp16_t * q = (const ggml_fp16_t *) row;
+                    for (size_t i = 0; i < row_len; ++i) {
+                        if ((q[i] & 0x7c00) == 0x7c00) { bad = true; break; }
+                    }
+                } break;
+            case GGML_TYPE_F32:
+                {
+                    const float * q = (const float *) row;
+                    for (size_t i = 0; i < row_len; ++i) {
+                        if (!(fabsf(q[i]) <= GGML_SANITIZE_MAX)) { bad = true; break; }
+                    }
+                } break;
+            default:
+                {
+                    if (!ggml_is_quantized(type)) {
+                        // no repair for the remaining types
+                        return 0;
+                    }
+                    const size_t tsz_row_blocks = row_bytes/tsz;
+                    for (size_t i = 0; i < tsz_row_blocks; ++i) {
+                        if (!ggml_validate_row_data(type, row + i*tsz, tsz)) { bad = true; break; }
+                    }
+                } break;
+        }
+
+        if (bad) {
+            memset(row, 0, row_bytes);
+            ++n_fixed;
+        }
+    }
+
+    return n_fixed;
+}
