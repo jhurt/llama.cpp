@@ -15,6 +15,8 @@
 #include "llama.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cctype>
 #include <cinttypes>
 #include <cmath>
 #include <cstring>
@@ -716,6 +718,50 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         resolve(llm_fused_op_top_k_mask_probe, cparams.fused_top_k_mask);
         cparams.auto_ftkm = false;
     }
+}
+
+//
+// Dump the first computation graph of the process in dot format (for debugging purposes).
+//
+// Enabled by the LLAMA_DUMP_GRAPH environment variable:
+//   LLAMA_DUMP_GRAPH=<path>  write the graph to <path> (e.g. /tmp/llama.dot)
+//   LLAMA_DUMP_GRAPH=1       write the graph to ./llama.dot
+//
+// The graph is dumped only once per process - for the first ubatch that is computed.
+// Render it with: dot -Tpng <path> -o <path>.png
+//
+static void llama_dump_graph_first_pass(struct ggml_cgraph * gf) {
+    static std::atomic<bool> dumped{false};
+
+    const char * env = getenv("LLAMA_DUMP_GRAPH");
+    if (env == nullptr || env[0] == '\0' || strcmp(env, "0") == 0) {
+        return;
+    }
+
+    bool expected = false;
+    if (!dumped.compare_exchange_strong(expected, true)) {
+        return;
+    }
+
+    auto is_flag = [](const char * v) {
+        char buf[8] = {0};
+        for (size_t i = 0; v[i] != '\0' && i + 1 < sizeof(buf); i++) {
+            buf[i] = (char) tolower((unsigned char) v[i]);
+        }
+        return strcmp(buf, "1") == 0 || strcmp(buf, "true") == 0 || strcmp(buf, "yes") == 0;
+    };
+
+    const char * path = is_flag(env) ? "llama.dot" : env;
+
+    if (gf == nullptr) {
+        LLAMA_LOG_ERROR("%s: graph is null, nothing to dump\n", __func__);
+        return;
+    }
+
+    LLAMA_LOG_INFO("%s: dumping first pass graph (n_nodes = %d) to %s\n",
+            __func__, ggml_graph_n_nodes(gf), path);
+
+    ggml_graph_dump_dot(gf, NULL, path);
 }
 
 static int llama_graph_n_input_tensors(ggml_cgraph * gf) {
@@ -1874,6 +1920,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
+
+    llama_dump_graph_first_pass(res->get_gf());
 
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
     if (status != GGML_STATUS_SUCCESS) {
