@@ -91,6 +91,9 @@ void ggml_metal_encoder_memory_barrier(ggml_metal_encoder_t encoder);
 
 void ggml_metal_encoder_end_encoding(ggml_metal_encoder_t encoder);
 
+// end the current encoder and start a new one on the same command buffer
+void ggml_metal_encoder_restart(ggml_metal_encoder_t encoder);
+
 //
 // MTLLibrary wrapper
 //

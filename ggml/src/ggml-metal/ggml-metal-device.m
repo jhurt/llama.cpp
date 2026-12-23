@@ -841,6 +841,9 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_compile_pipeline(ggml_
 
 struct ggml_metal_encoder {
     id<MTLComputeCommandEncoder> obj;
+
+    id<MTLCommandBuffer> cmd_buf;
+    bool concurrent;
 };
 
 ggml_metal_encoder_t ggml_metal_encoder_init(ggml_metal_cmd_buf_t cmd_buf_raw, bool concurrent) {
@@ -855,6 +858,9 @@ ggml_metal_encoder_t ggml_metal_encoder_init(ggml_metal_cmd_buf_t cmd_buf_raw, b
     }
 
     [res->obj retain];
+
+    res->cmd_buf    = cmd_buf;
+    res->concurrent = concurrent;
 
     return res;
 }
@@ -907,6 +913,19 @@ void ggml_metal_encoder_memory_barrier(ggml_metal_encoder_t encoder) {
 
 void ggml_metal_encoder_end_encoding(ggml_metal_encoder_t encoder) {
     [encoder->obj endEncoding];
+}
+
+void ggml_metal_encoder_restart(ggml_metal_encoder_t encoder) {
+    [encoder->obj endEncoding];
+    [encoder->obj release];
+
+    if (encoder->concurrent) {
+        encoder->obj = [encoder->cmd_buf computeCommandEncoderWithDispatchType: MTLDispatchTypeConcurrent];
+    } else {
+        encoder->obj = [encoder->cmd_buf computeCommandEncoder];
+    }
+
+    [encoder->obj retain];
 }
 
 struct ggml_metal_device {

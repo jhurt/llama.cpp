@@ -10,6 +10,9 @@ typedef struct ggml_metal_op * ggml_metal_op_t;
 
 struct ggml_metal_fusion; // forward decl (ggml-metal-device.h)
 
+// buffer and offset of a tensor in the Metal buffer holding it
+struct ggml_metal_buffer_id ggml_metal_get_buffer_id(const struct ggml_tensor * t);
+
 ggml_metal_op_t ggml_metal_op_init(
         ggml_metal_device_t dev,
         ggml_metal_cmd_buf_t cmd_buf,
@@ -24,6 +27,10 @@ ggml_metal_op_t ggml_metal_op_init(
 void ggml_metal_op_free(ggml_metal_op_t ctx);
 
 int ggml_metal_op_n_nodes(ggml_metal_op_t ctx);
+
+// the command buffer the ops are currently encoded into; it can change when a node needs a
+// separate command buffer (e.g. the MPSGraph SDPA path). the caller must commit the returned one.
+ggml_metal_cmd_buf_t ggml_metal_op_cmd_buf(ggml_metal_op_t ctx);
 
 int ggml_metal_op_encode(ggml_metal_op_t ctx, int idx);
 
@@ -46,6 +53,7 @@ size_t ggml_metal_op_flash_attn_ext_extra_tmp(const struct ggml_tensor * op);
 size_t ggml_metal_op_flash_attn_ext_extra_kv_f16(const struct ggml_tensor * op);
 size_t ggml_metal_op_flash_attn_ext_extra_idx(const struct ggml_tensor * op);
 size_t ggml_metal_op_flash_attn_ext_extra_rows(const struct ggml_tensor * op);
+size_t ggml_metal_op_flash_attn_ext_extra_mpsgraph(const struct ggml_tensor * op);
 
 size_t ggml_metal_op_argmax_extra(const struct ggml_tensor * op);
 

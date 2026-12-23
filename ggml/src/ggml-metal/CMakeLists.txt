@@ -1,6 +1,8 @@
 find_library(FOUNDATION_LIBRARY Foundation REQUIRED)
 find_library(METAL_FRAMEWORK    Metal      REQUIRED)
 find_library(METALKIT_FRAMEWORK MetalKit   REQUIRED)
+find_library(MPSGRAPH_FRAMEWORK  MetalPerformanceShadersGraph REQUIRED)
+find_library(MPSFRAMEWORK_LIBRARY MetalPerformanceShaders REQUIRED)
 
 message(STATUS "Metal framework found")
 
@@ -11,6 +13,7 @@ ggml_add_backend_library(ggml-metal
                          ggml-metal-common.cpp
                          ggml-metal-context.m
                          ggml-metal-fusion.cpp
+                         ggml-metal-mpsgraph.m
                          ggml-metal-ops.cpp
                          ggml-metal-tuning.cpp
                         )
@@ -19,6 +22,8 @@ target_link_libraries(ggml-metal PRIVATE
                       ${FOUNDATION_LIBRARY}
                       ${METAL_FRAMEWORK}
                       ${METALKIT_FRAMEWORK}
+                      ${MPSGRAPH_FRAMEWORK}
+                      ${MPSFRAMEWORK_LIBRARY}
                       )
 
 if (GGML_METAL_NDEBUG)

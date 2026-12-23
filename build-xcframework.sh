@@ -46,9 +46,9 @@ build_spec() {
     esac
 }
 
-# Default: build everything
+# Default: macOS arm64 only
 if [[ $# -eq 0 ]]; then
-    BUILDS=(ios-sim ios-device macos visionos visionos-sim tvos-sim tvos-device)
+    BUILDS=(macos)
 else
     BUILDS=("$@")
 fi
@@ -193,6 +193,8 @@ framework module llama {
     link framework "Accelerate"
     link framework "Metal"
     link framework "Foundation"
+    link framework "MetalPerformanceShaders"
+    link framework "MetalPerformanceShadersGraph"
 
     export *
 }
@@ -389,6 +391,7 @@ combine_static_libraries() {
         $min_version_flag \
         -Wl,-force_load,"${temp_dir}/combined.a" \
         -framework Foundation -framework Metal -framework Accelerate -framework Network \
+        -framework MetalPerformanceShaders -framework MetalPerformanceShadersGraph \
         $rdma_link \
         -install_name "$install_name" \
         -o "${base_dir}/${output_lib}"

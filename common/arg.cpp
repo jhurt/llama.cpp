@@ -1759,6 +1759,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                            }
                        }).set_env("LLAMA_ARG_FLASH_ATTN"));
     add_opt(common_arg(
+        {"--metal-mpsgraph-sdpa"},
+        {"--no-metal-mpsgraph-sdpa"},
+        string_format("use Apple MPSGraph scaled dot product attention for Metal flash attention (default: %s)",
+                      params.metal_mpsgraph_sdpa ? "true" : "false"),
+        [](common_params & params, bool value) {
+            params.metal_mpsgraph_sdpa = value;
+
+            // read by the Metal backend before its devices are created
+            common_set_env("GGML_METAL_MPSGRAPH_SDPA", value ? "1" : "0");
+        }
+    ).set_env("LLAMA_ARG_METAL_MPSGRAPH_SDPA"));
+    add_opt(common_arg(
         {"-p", "--prompt"}, "PROMPT",
         "prompt to start generation with; for system message, use -sys",
         [](common_params & params, const std::string & value) {

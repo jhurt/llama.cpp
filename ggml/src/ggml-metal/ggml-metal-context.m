@@ -313,7 +313,7 @@ void ggml_metal_synchronize(ggml_metal_t ctx) {
     }
 }
 
-static struct ggml_metal_buffer_id ggml_metal_get_buffer_id(const struct ggml_tensor * t) {
+struct ggml_metal_buffer_id ggml_metal_get_buffer_id(const struct ggml_tensor * t) {
     if (!t) {
         return (struct ggml_metal_buffer_id) { nil, 0 };
     }
@@ -593,9 +593,19 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                     idx += res - 1;
                 }
 
+                // the op context can switch to a new command buffer after an MPSGraph node
+                id<MTLCommandBuffer> cmd_buf_cur = (__bridge id<MTLCommandBuffer>) ggml_metal_op_cmd_buf(ctx_op);
+
                 ggml_metal_op_free(ctx_op);
 
-                [cmd_buf commit];
+                [cmd_buf_cur commit];
+
+                if (cmd_buf_cur != cmd_buf) {
+                    // the original command buffer was committed by the switch
+                    [cmd_buf release];
+                    [cmd_buf_cur retain];
+                    cmd_buf = cmd_buf_cur;
+                }
 
                 // checked and released by ggml_metal_synchronize
                 [ctx->cmd_bufs_ext addObject:cmd_buf];
@@ -825,7 +835,16 @@ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
             idx += res - 1;
         }
 
+        id<MTLCommandBuffer> cmd_buf_cur = (__bridge id<MTLCommandBuffer>) ggml_metal_op_cmd_buf(ctx_op);
+
         ggml_metal_op_free(ctx_op);
+
+        if (cmd_buf_cur != cmd_buf) {
+            // the original command buffer was committed when the op switched to a new one
+            [cmd_buf release];
+            ctx->cmd_bufs[cb_idx].obj = cmd_buf_cur;
+            cmd_buf = cmd_buf_cur;
+        }
 
         if (cb_idx < 2 || ctx->abort_callback == NULL) {
             [cmd_buf commit];

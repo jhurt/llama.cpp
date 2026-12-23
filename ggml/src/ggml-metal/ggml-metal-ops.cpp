@@ -9,6 +9,7 @@
 #include "ggml-metal-device.h"
 #include "ggml-metal-fusion.h"
 #include "ggml-metal-tuning.h"
+#include "ggml-metal-mpsgraph.h"
 
 #include <cassert>
 #include <algorithm>
@@ -18,18 +19,6 @@
 // threadgroups needed to fill the GPU
 // TODO: dedup
 static constexpr int64_t GGML_METAL_MIN_THREADGROUPS = 128;
-
-static ggml_metal_buffer_id ggml_metal_get_buffer_id(const ggml_tensor * t) {
-    if (!t) {
-        return { nullptr, 0 };
-    }
-
-    ggml_backend_buffer_t buffer = t->view_src ? t->view_src->buffer : t->buffer;
-
-    ggml_metal_buffer_t ctx = (ggml_metal_buffer_t) buffer->context;
-
-    return ggml_metal_buffer_get_id(ctx, t);
-}
 
 struct ggml_metal_op {
     ggml_metal_op(
@@ -43,6 +32,7 @@ struct ggml_metal_op {
         bool use_capture,
         int  debug_graph) {
         this->dev             = dev;
+        this->cmd_buf         = cmd_buf;
         this->lib             = ggml_metal_device_get_library(dev);
         this->enc             = ggml_metal_encoder_init(cmd_buf, use_concurrency);
         this->mem_ranges      = ggml_mem_ranges_init(debug_graph);
@@ -102,6 +92,7 @@ struct ggml_metal_op {
     }
 
     ggml_metal_device_t  dev;
+    ggml_metal_cmd_buf_t cmd_buf;
     ggml_metal_library_t lib;
     ggml_metal_encoder_t enc;
     ggml_mem_ranges_t    mem_ranges;
@@ -154,6 +145,10 @@ void ggml_metal_op_free(ggml_metal_op_t ctx) {
 
 int ggml_metal_op_n_nodes(ggml_metal_op_t ctx) {
     return ctx->n_nodes();
+}
+
+ggml_metal_cmd_buf_t ggml_metal_op_cmd_buf(ggml_metal_op_t ctx) {
+    return ctx->cmd_buf;
 }
 
 static bool ggml_metal_op_concurrency_reset(ggml_metal_op_t ctx) {
@@ -3697,7 +3692,15 @@ size_t ggml_metal_op_flash_attn_ext_extra_rows(const ggml_tensor * op) {
 
     const ggml_tensor * kv_rows = op->src[5];
 
-    if (!kv_rows || ggml_metal_op_flash_attn_ext_use_vec(op)) {
+    if (!kv_rows) {
+        return 0;
+    }
+
+    // the vec kernels gather the rows inline; the MPSGraph path gathers them explicitly
+    const bool use_mpsgraph = ggml_metal_mpsgraph_sdpa_enabled() && ggml_metal_mpsgraph_sdpa_supported(op) &&
+        !ggml_metal_tuning::fa_vec_is_override();
+
+    if (ggml_metal_op_flash_attn_ext_use_vec(op) && !use_mpsgraph) {
         return 0;
     }
 
@@ -3718,6 +3721,36 @@ size_t ggml_metal_op_flash_attn_ext_extra_rows(const ggml_tensor * op) {
     return k_size + v_size;
 }
 
+// contiguous copies of the MPSGraph SDPA inputs (the SDPA op takes no strides)
+size_t ggml_metal_op_flash_attn_ext_extra_mpsgraph(const ggml_tensor * op) {
+    assert(op->op == GGML_OP_FLASH_ATTN_EXT);
+
+    if (!ggml_metal_mpsgraph_sdpa_enabled() || !ggml_metal_mpsgraph_sdpa_supported(op) ||
+        ggml_metal_tuning::fa_vec_is_override()) {
+        return 0;
+    }
+
+    size_t res = 0;
+
+    // the kv_rows lists are gathered into their own buffer (see extra_rows), which replaces the
+    // strided copies of K and V
+    const bool has_rows = op->src[5] != NULL;
+
+    for (int i = 0; i < 3; ++i) {
+        if (has_rows && (i == 1 || i == 2)) {
+            continue;
+        }
+
+        const ggml_tensor * t = op->src[i];
+
+        if (!ggml_is_contiguous(t)) {
+            res += GGML_PAD(ggml_nbytes(t), 16);
+        }
+    }
+
+    return res;
+}
+
 int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
 
@@ -3725,6 +3758,154 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_t enc = ctx->enc;
 
     const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ctx->dev);
+
+    // MPSGraph SDPA path, enabled with GGML_METAL_MPSGRAPH_SDPA=1
+    // note: the fa-vec test override forces the native vec kernel, so the path stays out of its way
+    if (ggml_metal_mpsgraph_sdpa_enabled() && ggml_metal_mpsgraph_sdpa_supported(op) &&
+        !ggml_metal_tuning::fa_vec_is_override()) {
+        ggml_metal_buffer_id bid_dst = ggml_metal_get_buffer_id(op);
+
+        ggml_metal_buffer_id bid_in[3];
+
+        uint64_t offs_scratch = ggml_nbytes(op);
+
+        // the kv_rows lists select the cache rows the attention runs over: gather them into a
+        // contiguous buffer, like the native kernels do
+        const ggml_tensor * kv_rows = op->src[5];
+
+        if (kv_rows != NULL) {
+            const bool v_is_view_of_k = ggml_metal_op_flash_attn_ext_v_is_view_of_k(op);
+
+            const int64_t ne10 = op->src[1]->ne[0];
+            const int64_t ne12 = op->src[1]->ne[2];
+            const int64_t ne20 = op->src[2]->ne[0];
+
+            const int64_t n_rows   = kv_rows->ne[0];
+            const int64_t n_slices = kv_rows->ne[1];
+
+            const ggml_type kv_type = ggml_metal_op_flash_attn_ext_kv_type(op);
+
+            GGML_ASSERT(ne20 % 4 == 0);
+
+            const size_t k_size = GGML_PAD(ggml_row_size(kv_type, ne10)*(size_t) n_rows*ne12*n_slices, 16);
+
+            ggml_metal_buffer_id bid_rows  = bid_dst;
+            bid_rows.offs += offs_scratch;
+            offs_scratch  += GGML_PAD(ggml_metal_op_flash_attn_ext_extra_rows(op), 16);
+
+            bid_in[0] = ggml_metal_get_buffer_id(op->src[0]);
+            bid_in[1] = bid_rows;
+            bid_in[2] = bid_rows;
+
+            if (!v_is_view_of_k) {
+                bid_in[2].offs += k_size;
+            }
+
+            ggml_metal_kargs_flash_attn_ext_rows args_rows = {
+                /*.ne11    =*/ (int32_t) n_rows,
+                /*.ne_12_2 =*/ (int32_t) ne12,
+                /*.ne10    =*/ (int32_t) ne10,
+                /*.ne20    =*/ (int32_t) (v_is_view_of_k ? 0 : ne20),
+                /*.v_off   =*/ k_size,
+                /*.nb11    =*/ op->src[1]->nb[1],
+                /*.nb12    =*/ op->src[1]->nb[2],
+                /*.nb21    =*/ op->src[2]->nb[1],
+                /*.nb22    =*/ op->src[2]->nb[2],
+            };
+
+            auto pipeline_rows = ggml_metal_library_get_pipeline_flash_attn_ext_rows(lib, op, kv_type);
+            const int nth = std::min(ggml_metal_pipeline_max_theads_per_threadgroup(pipeline_rows), 64);
+
+            ggml_metal_encoder_set_pipeline(enc, pipeline_rows);
+            ggml_metal_encoder_set_bytes   (enc, &args_rows, sizeof(args_rows), 0);
+            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 1);
+            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[2]), 2);
+            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(kv_rows),    3);
+            ggml_metal_encoder_set_buffer  (enc, bid_rows,                             4);
+
+            ggml_metal_encoder_dispatch_threadgroups(enc, n_rows, n_slices, 1, nth, 1, 1);
+
+            ggml_metal_op_concurrency_reset(ctx);
+        }
+
+        for (int i = 0; i < 3; ++i) {
+            if (kv_rows != NULL && (i == 1 || i == 2)) {
+                continue;
+            }
+
+            const ggml_tensor * t = op->src[i];
+
+            bid_in[i] = ggml_metal_get_buffer_id(t);
+
+            if (ggml_is_contiguous(t)) {
+                continue;
+            }
+
+            // the SDPA op takes no strides: gather the strided input into a contiguous copy
+            ggml_metal_buffer_id bid_stage = bid_dst;
+            bid_stage.offs += offs_scratch;
+            offs_scratch   += GGML_PAD(ggml_nbytes(t), 16);
+
+            ggml_metal_kargs_cpy args = {
+                /*.nk0  =*/ t->ne[0],
+                /*.ne00 =*/ t->ne[0],
+                /*.ne01 =*/ t->ne[1],
+                /*.ne02 =*/ t->ne[2],
+                /*.ne03 =*/ t->ne[3],
+                /*.nb00 =*/ t->nb[0],
+                /*.nb01 =*/ t->nb[1],
+                /*.nb02 =*/ t->nb[2],
+                /*.nb03 =*/ t->nb[3],
+                /*.ne0  =*/ t->ne[0],
+                /*.ne1  =*/ t->ne[1],
+                /*.ne2  =*/ t->ne[2],
+                /*.ne3  =*/ t->ne[3],
+                /*.nb0  =*/ ggml_type_size(t->type),
+                /*.nb1  =*/ ggml_type_size(t->type)*t->ne[0],
+                /*.nb2  =*/ ggml_type_size(t->type)*t->ne[0]*t->ne[1],
+                /*.nb3  =*/ ggml_type_size(t->type)*t->ne[0]*t->ne[1]*t->ne[2],
+            };
+
+            auto pipeline = ggml_metal_library_get_pipeline_cpy(lib, t->type, t->type);
+            const int nth = std::min(ggml_metal_pipeline_max_theads_per_threadgroup(pipeline), (int) t->ne[0]);
+
+            ggml_metal_encoder_set_pipeline(enc, pipeline);
+            ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+            ggml_metal_encoder_set_buffer  (enc, bid_in[i], 1);
+            ggml_metal_encoder_set_buffer  (enc, bid_stage, 2);
+
+            ggml_metal_encoder_dispatch_threadgroups(enc, t->ne[1], t->ne[2], t->ne[3], nth, 1, 1);
+
+            bid_in[i] = bid_stage;
+        }
+
+        // MPSGraph encodes into the same command buffer, so close the ggml compute encoder first
+        // and restart it after the graph's work
+        ggml_metal_encoder_end_encoding(enc);
+
+        ggml_metal_cmd_buf_t cmd_buf_new = ctx->cmd_buf;
+
+        if (ggml_metal_mpsgraph_sdpa_encode(ctx->dev, ctx->cmd_buf, &cmd_buf_new, op, bid_in[0], bid_in[1], bid_in[2])) {
+            if (cmd_buf_new != ctx->cmd_buf) {
+                // MPSGraph moved its work to a new command buffer with commitAndContinue
+                ggml_metal_encoder_free(enc);
+
+                ctx->cmd_buf = cmd_buf_new;
+                ctx->enc     = ggml_metal_encoder_init(ctx->cmd_buf, ctx->use_concurrency);
+            } else {
+                ggml_metal_encoder_restart(enc);
+            }
+
+            // the graph's work is a barrier for the ops that follow
+            if (ctx->mem_ranges) {
+                ggml_mem_ranges_reset(ctx->mem_ranges);
+            }
+
+            return 1;
+        }
+
+        ggml_metal_encoder_restart(enc);
+    }
 
     GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
     GGML_TENSOR_LOCALS(uint64_t, nb0, op->src[0], nb);
