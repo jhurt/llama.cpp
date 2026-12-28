@@ -1489,4 +1489,43 @@ typedef struct {
     int64_t ne;
 } ggml_metal_kargs_silu_back;
 
+// flash_attn_torch: PyTorch-style sdpa_vector kernel (one query row per threadgroup)
+// K and V may be a view of the same cache (V is a view of K) and the cache is indexed through
+// kv_rows when the attention runs over a gathered set of rows
+typedef struct {
+    int64_t  ne01;     // number of queries
+    int64_t  ne02;     // number of heads
+    int64_t  ne03;     // number of batches
+    uint64_t nb01;     // Q strides (rows are the ne0-contiguous dim)
+    uint64_t nb02;
+    uint64_t nb03;
+    int64_t  ne11;     // number of keys
+    int64_t  ne_12_2;  // number of K/V heads
+    int64_t  ne_12_3;  // number of K/V batches
+    uint64_t nb11;     // K strides
+    uint64_t nb12;
+    uint64_t nb13;
+    uint64_t nb21;     // V strides
+    uint64_t nb22;
+    uint64_t nb23;
+    int64_t  ne31;     // mask dims
+    int64_t  ne32;
+    int64_t  ne33;
+    uint64_t nb31;     // mask strides
+    uint64_t nb32;
+    uint64_t nb33;
+    int64_t  ne1;      // output dims
+    int64_t  ne2;
+    int64_t  ne3;
+    uint64_t nb1;      // output strides
+    uint64_t nb2;
+    uint64_t nb3;
+    float    scale;
+    float    logit_softcap;
+    int32_t  has_mask;
+    int32_t  has_sinks;
+    int32_t  has_kv_rows;
+    int32_t  gqa_factor;
+} ggml_metal_kargs_flash_attn_torch;
+
 #endif // GGML_METAL_IMPL

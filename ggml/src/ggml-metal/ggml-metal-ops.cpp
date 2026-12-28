@@ -3718,6 +3718,181 @@ size_t ggml_metal_op_flash_attn_ext_extra_rows(const ggml_tensor * op) {
     return k_size + v_size;
 }
 
+// flash_attn_torch: the PyTorch-style sdpa_vector kernel, enabled with GGML_METAL_FA_TORCH=1
+static bool ggml_metal_op_flash_attn_ext_use_torch(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char * env = getenv("GGML_METAL_FA_TORCH");
+        enabled = env && atoi(env) != 0;
+    }
+    return enabled != 0;
+}
+
+static bool ggml_metal_op_flash_attn_torch_supported(const ggml_tensor * op) {
+    assert(op->op == GGML_OP_FLASH_ATTN_EXT);
+
+    const ggml_tensor * q = op->src[0];
+    const ggml_tensor * k = op->src[1];
+    const ggml_tensor * v = op->src[2];
+    const ggml_tensor * mask = op->src[3];
+    const ggml_tensor * kv_rows = op->src[5];
+
+    // the kernel is a decode kernel: one query row per threadgroup, f16/f32 K/V, supported head sizes
+    if (q->type != GGML_TYPE_F32) {
+        return false;
+    }
+
+    // one query row per threadgroup, so it is only worth it for small batches (decode)
+    if (q->ne[1] >= 20) {
+        return false;
+    }
+
+    if (k->type != v->type || (k->type != GGML_TYPE_F16 && k->type != GGML_TYPE_F32)) {
+        return false;
+    }
+
+    const int64_t dk = k->ne[0];
+    const int64_t dv = v->ne[0];
+
+    if (dk != dv) {
+        return false;
+    }
+
+    if (dk != 64 && dk != 96 && dk != 128 && dk != 256) {
+        return false;
+    }
+
+    // no sinks, no bias, no softcap
+    if (op->src[4] != NULL || ggml_flash_attn_ext_has_bias(op)) {
+        return false;
+    }
+
+    float max_bias, logit_softcap;
+    memcpy(&max_bias,      ((const int32_t *) op->op_params) + 1, sizeof(max_bias));
+    memcpy(&logit_softcap, ((const int32_t *) op->op_params) + 2, sizeof(logit_softcap));
+
+    if (max_bias != 0.0f || logit_softcap != 0.0f) {
+        return false;
+    }
+
+    const enum ggml_prec prec = ggml_flash_attn_ext_get_prec(op);
+
+    if (prec != GGML_PREC_UNDEFINED && prec != GGML_PREC_F32) {
+        return false;
+    }
+
+    // the row lists are handled directly by the kernel
+    if (kv_rows != NULL) {
+        if (kv_rows->type != GGML_TYPE_I32 || !ggml_is_contiguous(kv_rows)) {
+            return false;
+        }
+        if (kv_rows->ne[1] != q->ne[3]) {
+            return false;
+        }
+        if (k->ne[3] != 1 || v->ne[3] != 1) {
+            return false;
+        }
+    } else if (q->ne[3] != k->ne[3] || q->ne[3] != v->ne[3]) {
+        return false;
+    }
+
+    if (q->ne[2] % k->ne[2] != 0 || k->ne[2] != v->ne[2]) {
+        return false;
+    }
+
+    if (mask != NULL) {
+        if (mask->type != GGML_TYPE_F16) {
+            return false;
+        }
+
+        // the mask is indexed by [n_k, n_q, mask_heads, mask_batch]
+        if (mask->ne[0] != k->ne[1] || mask->ne[1] != q->ne[1]) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+static int ggml_metal_op_flash_attn_torch(ggml_metal_op_t ctx, ggml_tensor * op) {
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    const ggml_tensor * q = op->src[0];
+    const ggml_tensor * k = op->src[1];
+    const ggml_tensor * v = op->src[2];
+    const ggml_tensor * mask = op->src[3];
+    const ggml_tensor * kv_rows = op->src[5];
+
+    float scale;
+    memcpy(&scale, ((const int32_t *) op->op_params) + 0, sizeof(scale));
+
+    ggml_metal_kargs_flash_attn_torch args = {
+        /*.ne01   =*/ q->ne[1],
+        /*.ne02   =*/ q->ne[2],
+        /*.ne03   =*/ q->ne[3],
+        /*.nb01   =*/ q->nb[1],
+        /*.nb02   =*/ q->nb[2],
+        /*.nb03   =*/ q->nb[3],
+        /*.ne11   =*/ k->ne[1],
+        /*.ne_12_2=*/ k->ne[2],
+        /*.ne_12_3=*/ k->ne[3],
+        /*.nb11   =*/ k->nb[1],
+        /*.nb12   =*/ k->nb[2],
+        /*.nb13   =*/ k->nb[3],
+        /*.nb21   =*/ v->nb[1],
+        /*.nb22   =*/ v->nb[2],
+        /*.nb23   =*/ v->nb[3],
+        /*.ne31   =*/ mask ? mask->ne[0] : 0,
+        /*.ne32   =*/ mask ? mask->ne[2] : 1,
+        /*.ne33   =*/ mask ? mask->ne[3] : 1,
+        /*.nb31   =*/ mask ? mask->nb[1] : 0,
+        /*.nb32   =*/ mask ? mask->nb[2] : 0,
+        /*.nb33   =*/ mask ? mask->nb[3] : 0,
+        /*.ne1    =*/ op->ne[1],
+        /*.ne2    =*/ op->ne[2],
+        /*.ne3    =*/ op->ne[3],
+        /*.nb1    =*/ op->nb[1],
+        /*.nb2    =*/ op->nb[2],
+        /*.nb3    =*/ op->nb[3],
+        /*.scale  =*/ scale,
+        /*.logit_softcap =*/ 0.0f,
+        /*.has_mask   =*/ mask != NULL,
+        /*.has_sinks  =*/ 0,
+        /*.has_kv_rows=*/ kv_rows != NULL,
+        /*.gqa_factor =*/ (int32_t) (q->ne[2] / k->ne[2]),
+    };
+
+    ggml_metal_buffer_id bid_src0 = ggml_metal_get_buffer_id(op->src[0]);
+    ggml_metal_buffer_id bid_src1 = ggml_metal_get_buffer_id(op->src[1]);
+    ggml_metal_buffer_id bid_src2 = ggml_metal_get_buffer_id(op->src[2]);
+    ggml_metal_buffer_id bid_src3 = mask    ? ggml_metal_get_buffer_id(op->src[3]) : bid_src0;
+    ggml_metal_buffer_id bid_rows = kv_rows ? ggml_metal_get_buffer_id(op->src[5]) : bid_src0;
+    ggml_metal_buffer_id bid_dst  = ggml_metal_get_buffer_id(op);
+
+    // threadgroup memory: BN*BD floats for the partial outputs + 2*BN floats for max/sum
+    const size_t smem = (32*32 + 2*32)*sizeof(float);
+
+    auto pipeline = ggml_metal_library_get_pipeline_flash_attn_torch(lib, op);
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, bid_src0, 1);
+    ggml_metal_encoder_set_buffer  (enc, bid_src1, 2);
+    ggml_metal_encoder_set_buffer  (enc, bid_src2, 3);
+    ggml_metal_encoder_set_buffer  (enc, bid_src3, 4);
+    ggml_metal_encoder_set_buffer  (enc, bid_rows, 5);
+    ggml_metal_encoder_set_buffer  (enc, bid_dst,  6);
+    ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
+
+    // one threadgroup per (head, query row), BN simdgroups stride over the keys
+    ggml_metal_encoder_dispatch_threadgroups(enc, (int) (q->ne[2]*q->ne[3]), (int) q->ne[1], 1, 32*32, 1, 1);
+
+    ggml_metal_op_concurrency_reset(ctx);
+
+    return 1;
+}
+
 int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
 
@@ -3725,6 +3900,11 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_t enc = ctx->enc;
 
     const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ctx->dev);
+
+    // the PyTorch-style sdpa_vector kernel, enabled with GGML_METAL_FA_TORCH=1
+    if (ggml_metal_op_flash_attn_ext_use_torch() && ggml_metal_op_flash_attn_torch_supported(op)) {
+        return ggml_metal_op_flash_attn_torch(ctx, op);
+    }
 
     GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
     GGML_TENSOR_LOCALS(uint64_t, nb0, op->src[0], nb);

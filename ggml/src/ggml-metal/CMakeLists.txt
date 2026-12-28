@@ -38,6 +38,7 @@ set(METALLIB_KERNELS_FA_SHARED
 
 set(METALLIB_KERNEL_SOURCES
     kernels/fa_aux.metal
+    kernels/flash_attn_torch.metal
     kernels/fa_f8_e4m3.metal
     kernels/fa_f16.metal
     kernels/fa_f32.metal

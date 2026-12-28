@@ -1759,6 +1759,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                            }
                        }).set_env("LLAMA_ARG_FLASH_ATTN"));
     add_opt(common_arg(
+        {"--flash-attn-torch"},
+        {"--no-flash-attn-torch"},
+        string_format("use the PyTorch-style sdpa_vector Metal flash attention kernel (default: %s)",
+                      params.flash_attn_torch ? "true" : "false"),
+        [](common_params & params, bool value) {
+            params.flash_attn_torch = value;
+
+            // read by the Metal backend before the graph is encoded
+            common_set_env("GGML_METAL_FA_TORCH", value ? "1" : "0");
+        }
+    ).set_env("LLAMA_ARG_FLASH_ATTN_TORCH"));
+    add_opt(common_arg(
         {"-p", "--prompt"}, "PROMPT",
         "prompt to start generation with; for system message, use -sys",
         [](common_params & params, const std::string & value) {
