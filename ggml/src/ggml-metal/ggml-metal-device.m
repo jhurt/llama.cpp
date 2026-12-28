@@ -10,29 +10,28 @@
 
 #include <Metal/Metal.h>
 
+#include <os/lock.h>
+#include <pthread.h>
 #include <stdatomic.h>
+#include <sys/time.h>
 
-#ifndef TARGET_OS_VISION
-#define TARGET_OS_VISION 0
+#if !TARGET_OS_OSX || !TARGET_CPU_ARM64
+#error "ggml-metal Metal 4.1 backend requires macOS 26.5+ on arm64"
 #endif
 
-// create residency sets only on macOS >= 15.0
-#if !TARGET_CPU_X86_64 && TARGET_OS_OSX && __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000 || \
-    TARGET_OS_IOS && __IPHONE_OS_VERSION_MAX_ALLOWED >= 180000 || \
-    TARGET_OS_TV && __TV_OS_VERSION_MAX_ALLOWED >= 180000 || \
-    TARGET_OS_VISION && __VISION_OS_VERSION_MAX_ALLOWED >= 200000
-#define GGML_METAL_HAS_RESIDENCY_SETS 1
-#endif
+static const MTLStages GGML_METAL_ALL_STAGES =
+    MTLStageDispatch | MTLStageBlit | MTLStageMachineLearning;
 
-// overload of MTLGPUFamilyMetalX (not available in some environments)
-static const NSInteger MTLGPUFamilyMetal3_GGML = 5001;
-static const NSInteger MTLGPUFamilyMetal4_GGML = 5002;
+static const NSUInteger GGML_METAL_MAX_ARG_BUFFERS  = 31;
+static const size_t     GGML_METAL_CONST_CHUNK_SIZE = 256 * 1024;
+static const size_t     GGML_METAL_CONST_ALIGN      = 16;
 
-// overload of MTLGPUFamilyAppleX (not available in some environments)
-static const NSInteger MTLGPUFamilyApple10_GGML = 1010;
-
-// MTLLanguageVersion4_0 is not present in older SDKs
-static const NSUInteger MTLLanguageVersion4_0_GGML = 4 << 16;
+static MTLLanguageVersion ggml_metal_language_version(void) {
+    if (@available(macOS 27.0, *)) {
+        return MTLLanguageVersion4_1;
+    }
+    return MTLLanguageVersion4_0;
+}
 
 #if !GGML_METAL_EMBED_LIBRARY
 // Here to assist with NSBundle Path Hack
@@ -203,17 +202,9 @@ static void ggml_metal_library_build_index(ggml_metal_library_t lib) {
     }
 }
 
+#if !GGML_METAL_EMBED_LIBRARY
 // note: defined below, after struct ggml_metal_device
 static void ggml_metal_device_disable_tensor(ggml_metal_device_t dev);
-
-// the tensor API headers are exposed to the shader compiler only at Metal language version 4.0
-static void ggml_metal_compile_options_set_lang(MTLCompileOptions * options, bool has_tensor) {
-    if (!has_tensor) {
-        return;
-    }
-
-    options.languageVersion = (MTLLanguageVersion) MTLLanguageVersion4_0_GGML;
-}
 
 // Parse a `#include "name"` line. Returns the quoted name in *include_name on
 // success. Whitespace-tolerant; ignores `#include <...>` (system headers).
@@ -314,15 +305,16 @@ static NSString * ggml_metal_library_flatten_source(NSString * path_source, NSEr
     }
     return src;
 }
+#endif // !GGML_METAL_EMBED_LIBRARY
 
-// Compile all per-kind libraries in parallel. `source_for_kind` returns the MSL
+// Compile all per-kind libraries in parallel via MTL4Compiler. `source_for_kind` returns the MSL
 // source for a kind (the helper takes ownership and releases it), or nil with
 // *err set on failure. On success the objs[] slots are populated and the routing
 // index is built; on any failure every error is logged and false is returned
 // (the caller is responsible for freeing `res`).
 static bool ggml_metal_library_compile_all(
         ggml_metal_library_t res,
-        id<MTLDevice> device,
+        id<MTL4Compiler> compiler,
         NSDictionary * prep,
         NSString * (^source_for_kind)(int kind, NSError ** err),
         const char * origin) {
@@ -354,12 +346,18 @@ static bool ggml_metal_library_compile_all(
             @autoreleasepool {
                 MTLCompileOptions * options = [MTLCompileOptions new];
                 options.preprocessorMacros = prep;
-                options.optimizationLevel = MTLLibraryOptimizationLevelSize;
+                options.optimizationLevel = MTLLibraryOptimizationLevelDefault;
                 options.mathMode = MTLMathModeFast;
-                options.languageVersion = MTLLanguageVersion4_0;
+                options.languageVersion = ggml_metal_language_version();
 
-                lib = [device newLibraryWithSource:src options:options error:&error];
+                MTL4LibraryDescriptor * lib_desc = [MTL4LibraryDescriptor new];
+                lib_desc.source  = src;
+                lib_desc.options = options;
+                lib_desc.name    = [NSString stringWithUTF8String:k_lib_names[kind]];
 
+                lib = [compiler newLibraryWithDescriptor:lib_desc error:&error];
+
+                [lib_desc release];
                 [options release];
 
                 // retain the error before the autorelease pool drains it
@@ -413,6 +411,7 @@ static bool ggml_metal_library_compile_all(
     return ok;
 }
 
+#if !GGML_METAL_EMBED_LIBRARY
 // look for <name>.metallib as a bundle resource, then next to the running binary
 static NSString * ggml_metal_find_metallib(NSBundle * bundle, NSString * name) {
     NSError * error = nil;
@@ -452,9 +451,12 @@ static NSString * ggml_metal_find_metallib(NSBundle * bundle, NSString * name) {
 
     return path_lib;
 }
+#endif // !GGML_METAL_EMBED_LIBRARY
 
 ggml_metal_library_t ggml_metal_library_init(ggml_metal_device_t dev) {
     id<MTLDevice> device = ggml_metal_device_get_obj(dev);
+    id<MTL4Compiler> compiler = ggml_metal_device_get_compiler(dev);
+    GGML_UNUSED(device);
 
     ggml_metal_library_t res = calloc(1, sizeof(struct ggml_metal_library));
     res->dev       = dev;
@@ -492,7 +494,7 @@ ggml_metal_library_t ggml_metal_library_init(ggml_metal_device_t dev) {
 #undef X
     };
 
-    const bool ok = ggml_metal_library_compile_all(res, device, prep,
+    const bool ok = ggml_metal_library_compile_all(res, compiler, prep,
         ^NSString * (int kind, NSError ** err) {
             (void) err;
             return [[NSString alloc] initWithBytes:lib_start[kind]
@@ -590,7 +592,7 @@ ggml_metal_library_t ggml_metal_library_init(ggml_metal_device_t dev) {
         path_per_kind[kind] = [path_source retain];
     }
 
-    const bool ok = ggml_metal_library_compile_all(res, device, prep,
+    const bool ok = ggml_metal_library_compile_all(res, compiler, prep,
         ^NSString * (int kind, NSError ** err) {
             return ggml_metal_library_flatten_source(path_per_kind[kind], err);
         }, "source");
@@ -615,7 +617,7 @@ ggml_metal_library_t ggml_metal_library_init_from_source(ggml_metal_device_t dev
         return NULL;
     }
 
-    id<MTLDevice> device = ggml_metal_device_get_obj(dev);
+    id<MTL4Compiler> compiler = ggml_metal_device_get_compiler(dev);
     id<MTLLibrary> library = nil;
     NSError * error = nil;
 
@@ -634,11 +636,15 @@ ggml_metal_library_t ggml_metal_library_init_from_source(ggml_metal_device_t dev
 
         MTLCompileOptions * options = [MTLCompileOptions new];
         options.preprocessorMacros = prep;
-        options.optimizationLevel = MTLLibraryOptimizationLevelSize;
+        options.optimizationLevel = MTLLibraryOptimizationLevelDefault;
         options.mathMode = MTLMathModeFast;
-        options.languageVersion = MTLLanguageVersion4_0;
+        options.languageVersion = ggml_metal_language_version();
 
-        library = [device newLibraryWithSource:src options:options error:&error];
+        MTL4LibraryDescriptor * lib_desc = [MTL4LibraryDescriptor new];
+        lib_desc.source  = src;
+        lib_desc.options = options;
+
+        library = [compiler newLibraryWithDescriptor:lib_desc error:&error];
         if (error) {
             if (verbose) {
                 GGML_LOG_ERROR("%s: error compiling source: %s\n", __func__, [[error description] UTF8String]);
@@ -648,6 +654,7 @@ ggml_metal_library_t ggml_metal_library_init_from_source(ggml_metal_device_t dev
             library = nil;
         }
 
+        [lib_desc release];
         [options release];
     }
 
@@ -775,28 +782,32 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_compile_pipeline(ggml_
         }
 
         id<MTLLibrary> mtl_lib = lib->objs[lib_idx];
+        id<MTL4Compiler> compiler = ggml_metal_device_get_compiler(lib->dev);
 
-        id<MTLFunction> mtl_function;
-        if (!cv) {
-            mtl_function = [mtl_lib newFunctionWithName:base_func];
-        } else {
-            mtl_function = [mtl_lib newFunctionWithName:base_func constantValues:cv->obj error:&error];
-        }
-        if (!mtl_function) {
-            [lib->lock unlock];
+        MTL4LibraryFunctionDescriptor * fn_desc = [MTL4LibraryFunctionDescriptor new];
+        fn_desc.library = mtl_lib;
+        fn_desc.name    = base_func;
 
-            GGML_LOG_ERROR("%s: failed to compile pipeline: base = '%s', name = '%s'\n", __func__, base, name);
-            if (error) {
-                GGML_LOG_ERROR("%s: %s\n", __func__, [[error description] UTF8String]);
-            }
-
-            return res;
+        MTL4FunctionDescriptor * compute_fn_desc = fn_desc;
+        MTL4SpecializedFunctionDescriptor * spec_desc = nil;
+        if (cv) {
+            spec_desc = [MTL4SpecializedFunctionDescriptor new];
+            spec_desc.functionDescriptor = fn_desc;
+            spec_desc.constantValues     = cv->obj;
+            compute_fn_desc = spec_desc;
         }
 
-        id<MTLDevice> device = ggml_metal_device_get_obj(lib->dev);
-        id<MTLComputePipelineState> obj = [device newComputePipelineStateWithFunction:mtl_function error:&error];
+        MTL4ComputePipelineDescriptor * ppl_desc = [MTL4ComputePipelineDescriptor new];
+        ppl_desc.label                     = [NSString stringWithUTF8String:name];
+        ppl_desc.computeFunctionDescriptor = compute_fn_desc;
 
-        [mtl_function release];
+        id<MTLComputePipelineState> obj = [compiler newComputePipelineStateWithDescriptor:ppl_desc
+                                                                      compilerTaskOptions:nil
+                                                                                    error:&error];
+
+        [ppl_desc release];
+        [spec_desc release];
+        [fn_desc release];
 
         if (!obj) {
             [lib->lock unlock];
@@ -835,26 +846,734 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_compile_pipeline(ggml_
     return res;
 }
 
+struct ggml_metal_device {
+    id<MTLDevice>        mtl_device;
+    id<MTL4CommandQueue> mtl_queue;
+    id<MTL4Compiler>     mtl_compiler;
+
+    // unified Metal 4 residency set attached to mtl_queue (avoids the 32-set per-queue limit)
+    id<MTLResidencySet> mtl_rset;
+    os_unfair_lock      rset_lock;
+
+    // reusable pools for Metal 4 command encoding resources
+    os_unfair_lock pool_lock;
+    NSMutableArray<id<MTL4CommandBuffer>>    * cmd_buf_pool;
+    NSMutableArray<id<MTL4CommandAllocator>> * alloc_pool;
+    NSMutableArray<id<MTL4ArgumentTable>>    * arg_table_pool;
+    NSMutableArray<id<MTLBuffer>>            * const_buf_pool;
+
+    ggml_metal_rsets_t rsets;
+
+    ggml_metal_library_t library;
+
+    struct ggml_metal_device_props props;
+
+    // shared fusion debugging context
+    struct ggml_metal_fusion_info * finfo;
+
+    // virtual address for GPU memory allocations
+    atomic_uintptr_t addr_virt;
+};
+
+static void ggml_metal_device_acquire_cmd_resources(
+        ggml_metal_device_t        dev,
+        id<MTL4CommandBuffer>    * out_cb,
+        id<MTL4CommandAllocator> * out_alloc,
+        id<MTL4ArgumentTable>    * out_table) {
+    id<MTL4CommandBuffer>    cb    = nil;
+    id<MTL4CommandAllocator> alloc = nil;
+    id<MTL4ArgumentTable>    table = nil;
+
+    os_unfair_lock_lock(&dev->pool_lock);
+    if (dev->cmd_buf_pool.count > 0) {
+        cb = [[dev->cmd_buf_pool lastObject] retain];
+        [dev->cmd_buf_pool removeLastObject];
+    }
+    if (dev->alloc_pool.count > 0) {
+        alloc = [[dev->alloc_pool lastObject] retain];
+        [dev->alloc_pool removeLastObject];
+    }
+    if (dev->arg_table_pool.count > 0) {
+        table = [[dev->arg_table_pool lastObject] retain];
+        [dev->arg_table_pool removeLastObject];
+    }
+    os_unfair_lock_unlock(&dev->pool_lock);
+
+    if (!cb) {
+        cb = [dev->mtl_device newCommandBuffer];
+    }
+    if (!alloc) {
+        alloc = [dev->mtl_device newCommandAllocator];
+    }
+    if (!table) {
+        @autoreleasepool {
+            MTL4ArgumentTableDescriptor * desc = [MTL4ArgumentTableDescriptor new];
+            desc.maxBufferBindCount = GGML_METAL_MAX_ARG_BUFFERS;
+            desc.initializeBindings = YES;
+
+            NSError * error = nil;
+            table = [dev->mtl_device newArgumentTableWithDescriptor:desc error:&error];
+            [desc release];
+
+            if (!table) {
+                GGML_ABORT("%s: failed to create MTL4ArgumentTable: %s\n", __func__,
+                           error ? [[error description] UTF8String] : "unknown error");
+            }
+        }
+    }
+
+    *out_cb    = cb;
+    *out_alloc = alloc;
+    *out_table = table;
+}
+
+static id<MTLBuffer> ggml_metal_device_acquire_const_buf(ggml_metal_device_t dev, size_t min_size) {
+    const size_t chunk_size = min_size > GGML_METAL_CONST_CHUNK_SIZE ? min_size : GGML_METAL_CONST_CHUNK_SIZE;
+
+    if (chunk_size == GGML_METAL_CONST_CHUNK_SIZE) {
+        os_unfair_lock_lock(&dev->pool_lock);
+        id<MTLBuffer> buf = nil;
+        if (dev->const_buf_pool.count > 0) {
+            buf = [[dev->const_buf_pool lastObject] retain];
+            [dev->const_buf_pool removeLastObject];
+        }
+        os_unfair_lock_unlock(&dev->pool_lock);
+
+        if (buf) {
+            return buf;
+        }
+    }
+
+    id<MTLBuffer> buf = [dev->mtl_device newBufferWithLength:chunk_size options:MTLResourceStorageModeShared];
+    if (!buf) {
+        GGML_ABORT("%s: failed to allocate Metal 4 constant staging buffer (size = %zu)\n", __func__, chunk_size);
+    }
+
+    ggml_metal_device_rset_add_alloc(dev, buf);
+
+    return buf;
+}
+
+static void ggml_metal_device_release_cmd_resources(
+        ggml_metal_device_t      dev,
+        id<MTL4CommandBuffer>    cb,
+        id<MTL4CommandAllocator> alloc,
+        id<MTL4ArgumentTable>    table,
+        id<MTLBuffer>          * const_inline,
+        size_t                   n_inline,
+        id<MTLBuffer>          * const_heap,
+        size_t                   n_heap) {
+    if (alloc) {
+        [alloc reset];
+    }
+
+    // collect oversized buffers to remove from residency set outside pool_lock
+    id<MTLBuffer> oversized_inline[8];
+    size_t n_oversized = 0;
+
+    os_unfair_lock_lock(&dev->pool_lock);
+    if (cb) {
+        [dev->cmd_buf_pool addObject:cb];
+    }
+    if (alloc) {
+        [dev->alloc_pool addObject:alloc];
+    }
+    if (table) {
+        [dev->arg_table_pool addObject:table];
+    }
+    for (size_t i = 0; i < n_inline; ++i) {
+        if (const_inline[i].length == GGML_METAL_CONST_CHUNK_SIZE) {
+            [dev->const_buf_pool addObject:const_inline[i]];
+        } else if (n_oversized < 8) {
+            oversized_inline[n_oversized++] = const_inline[i];
+        } else {
+            os_unfair_lock_unlock(&dev->pool_lock);
+            ggml_metal_device_rset_rm_alloc(dev, const_inline[i]);
+            os_unfair_lock_lock(&dev->pool_lock);
+        }
+    }
+    for (size_t i = 0; i < n_heap; ++i) {
+        if (const_heap[i].length == GGML_METAL_CONST_CHUNK_SIZE) {
+            [dev->const_buf_pool addObject:const_heap[i]];
+        } else if (n_oversized < 8) {
+            oversized_inline[n_oversized++] = const_heap[i];
+        } else {
+            os_unfair_lock_unlock(&dev->pool_lock);
+            ggml_metal_device_rset_rm_alloc(dev, const_heap[i]);
+            os_unfair_lock_lock(&dev->pool_lock);
+        }
+    }
+    os_unfair_lock_unlock(&dev->pool_lock);
+
+    for (size_t i = 0; i < n_oversized; ++i) {
+        ggml_metal_device_rset_rm_alloc(dev, oversized_inline[i]);
+    }
+    for (size_t i = 0; i < n_inline; ++i) {
+        [const_inline[i] release];
+    }
+    for (size_t i = 0; i < n_heap; ++i) {
+        [const_heap[i] release];
+    }
+
+    [table release];
+    [alloc release];
+    [cb release];
+}
+
 //
-// MTLComputeCommandEncoder wrapper
+// Producer/consumer barrier event (replaces MTLEvent / MTLSharedEvent)
+//
+
+struct ggml_metal_event {
+    ggml_metal_device_t dev;
+
+    pthread_mutex_t lock;
+    pthread_cond_t  cond;
+
+    uint64_t signaled_value;
+    uint64_t completed_value;
+};
+
+struct ggml_metal_event_signal {
+    ggml_metal_event_t ev;
+    uint64_t           target;
+};
+
+static void ggml_metal_event_complete_signals(struct ggml_metal_event_signal * signals, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        ggml_metal_event_t ev = signals[i].ev;
+        pthread_mutex_lock(&ev->lock);
+        if (signals[i].target > ev->completed_value) {
+            ev->completed_value = signals[i].target;
+        }
+        pthread_cond_broadcast(&ev->cond);
+        pthread_mutex_unlock(&ev->lock);
+    }
+}
+
+//
+// MTL4CommandBuffer & commit feedback wrapper
+//
+
+struct ggml_metal_commit_state {
+    atomic_int      refcount;
+    pthread_mutex_t lock;
+    pthread_cond_t  cond;
+    bool            completed;
+    NSError *       error;
+};
+
+static struct ggml_metal_commit_state * ggml_metal_commit_state_init(int initial_refs) {
+    struct ggml_metal_commit_state * st = calloc(1, sizeof(struct ggml_metal_commit_state));
+    atomic_init(&st->refcount, initial_refs);
+    pthread_mutex_init(&st->lock, NULL);
+    pthread_cond_init(&st->cond, NULL);
+    st->completed = false;
+    st->error     = nil;
+    return st;
+}
+
+static void ggml_metal_commit_state_release(struct ggml_metal_commit_state * st) {
+    if (!st) {
+        return;
+    }
+
+    if (atomic_fetch_sub_explicit(&st->refcount, 1, memory_order_acq_rel) == 1) {
+        if (st->error) {
+            [st->error release];
+        }
+        pthread_cond_destroy(&st->cond);
+        pthread_mutex_destroy(&st->lock);
+        free(st);
+    }
+}
+
+#define GGML_METAL_CMD_BUF_INLINE_CONST 4
+
+struct ggml_metal_cmd_buf {
+    ggml_metal_device_t      dev;
+    id<MTL4CommandBuffer>    obj;
+    id<MTL4CommandAllocator> allocator;
+    id<MTL4ArgumentTable>    arg_table;
+
+    // transient constant-argument staging buffers (sub-allocated for encoder set_bytes)
+    id<MTLBuffer>   const_bufs_inline[GGML_METAL_CMD_BUF_INLINE_CONST];
+    id<MTLBuffer> * const_bufs_heap;
+    size_t          n_const_bufs;
+    size_t          cap_const_bufs;
+    uint8_t *       const_buf_ptr;
+    MTLGPUAddress   const_buf_gpu_addr;
+    size_t          const_buf_len;
+    size_t          const_offs;
+
+    // producer-barrier events signaled by this command buffer upon GPU completion
+    struct ggml_metal_event_signal * signals;
+    size_t                           n_signals;
+    size_t                           cap_signals;
+
+    bool ended;
+    bool committed;
+
+    struct ggml_metal_commit_state * commit_state;
+};
+
+static void ggml_metal_cmd_buf_track_const_buf(ggml_metal_cmd_buf_t cb, id<MTLBuffer> buf) {
+    if (cb->n_const_bufs < GGML_METAL_CMD_BUF_INLINE_CONST) {
+        cb->const_bufs_inline[cb->n_const_bufs++] = buf;
+        return;
+    }
+
+    const size_t heap_idx = cb->n_const_bufs - GGML_METAL_CMD_BUF_INLINE_CONST;
+    if (heap_idx == cb->cap_const_bufs) {
+        cb->cap_const_bufs = cb->cap_const_bufs ? cb->cap_const_bufs * 2 : 4;
+        cb->const_bufs_heap = realloc(cb->const_bufs_heap, cb->cap_const_bufs * sizeof(id<MTLBuffer>));
+    }
+    cb->const_bufs_heap[heap_idx] = buf;
+    cb->n_const_bufs++;
+}
+
+static MTLGPUAddress ggml_metal_cmd_buf_alloc_const(ggml_metal_cmd_buf_t cb, const void * data, size_t size) {
+    const size_t aligned = (size + GGML_METAL_CONST_ALIGN - 1) & ~(GGML_METAL_CONST_ALIGN - 1);
+    const size_t alloc_sz = aligned > 0 ? aligned : GGML_METAL_CONST_ALIGN;
+
+    if (!cb->const_buf_ptr || cb->const_offs + alloc_sz > cb->const_buf_len) {
+        id<MTLBuffer> buf = ggml_metal_device_acquire_const_buf(cb->dev, alloc_sz);
+        ggml_metal_cmd_buf_track_const_buf(cb, buf);
+        cb->const_buf_ptr      = (uint8_t *) buf.contents;
+        cb->const_buf_gpu_addr = buf.gpuAddress;
+        cb->const_buf_len      = buf.length;
+        cb->const_offs         = 0;
+    }
+
+    if (size > 0) {
+        memcpy(cb->const_buf_ptr + cb->const_offs, data, size);
+    }
+
+    const MTLGPUAddress addr = cb->const_buf_gpu_addr + cb->const_offs;
+    cb->const_offs += alloc_sz;
+
+    return addr;
+}
+
+static void ggml_metal_cmd_buf_add_signal(ggml_metal_cmd_buf_t cb, ggml_metal_event_t ev, uint64_t target) {
+    if (cb->n_signals == cb->cap_signals) {
+        cb->cap_signals = cb->cap_signals ? cb->cap_signals * 2 : 4;
+        cb->signals = realloc(cb->signals, cb->cap_signals * sizeof(struct ggml_metal_event_signal));
+    }
+    cb->signals[cb->n_signals++] = (struct ggml_metal_event_signal) { ev, target };
+}
+
+ggml_metal_cmd_buf_t ggml_metal_cmd_buf_init(ggml_metal_device_t dev) {
+    ggml_metal_cmd_buf_t cb = calloc(1, sizeof(struct ggml_metal_cmd_buf));
+
+    cb->dev = dev;
+    ggml_metal_device_acquire_cmd_resources(dev, &cb->obj, &cb->allocator, &cb->arg_table);
+
+    [cb->obj beginCommandBufferWithAllocator:cb->allocator];
+
+    return cb;
+}
+
+void ggml_metal_cmd_buf_end(ggml_metal_cmd_buf_t cmd_buf) {
+    if (!cmd_buf || cmd_buf->ended) {
+        return;
+    }
+
+    [cmd_buf->obj endCommandBuffer];
+    cmd_buf->ended = true;
+}
+
+void ggml_metal_cmd_buf_commit_n(ggml_metal_device_t dev, ggml_metal_cmd_buf_t * cmd_bufs, size_t count, bool with_feedback) {
+    if (count == 0) {
+        return;
+    }
+
+    id<MTL4CommandBuffer> raw_cbs_inline[16];
+    id<MTL4CommandBuffer> * raw_cbs = count <= 16 ? raw_cbs_inline : malloc(count * sizeof(id<MTL4CommandBuffer>));
+
+    size_t total_signals = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (!cmd_bufs[i]->ended) {
+            ggml_metal_cmd_buf_end(cmd_bufs[i]);
+        }
+        raw_cbs[i] = cmd_bufs[i]->obj;
+        total_signals += cmd_bufs[i]->n_signals;
+    }
+
+    // fast path: commit without MTL4CommitOptions when neither feedback nor event signals are needed
+    if (!with_feedback && total_signals == 0) {
+        for (size_t i = 0; i < count; ++i) {
+            cmd_bufs[i]->committed = true;
+        }
+        [dev->mtl_queue commit:raw_cbs count:count];
+        if (raw_cbs != raw_cbs_inline) {
+            free(raw_cbs);
+        }
+        return;
+    }
+
+    @autoreleasepool {
+        struct ggml_metal_event_signal * all_signals = NULL;
+        if (total_signals > 0) {
+            all_signals = malloc(total_signals * sizeof(struct ggml_metal_event_signal));
+            size_t pos = 0;
+            for (size_t i = 0; i < count; ++i) {
+                if (cmd_bufs[i]->n_signals > 0) {
+                    memcpy(all_signals + pos, cmd_bufs[i]->signals,
+                           cmd_bufs[i]->n_signals * sizeof(struct ggml_metal_event_signal));
+                    pos += cmd_bufs[i]->n_signals;
+                }
+            }
+        }
+
+        struct ggml_metal_commit_state * state = ggml_metal_commit_state_init((int) count + 1);
+        for (size_t i = 0; i < count; ++i) {
+            cmd_bufs[i]->commit_state = state;
+            cmd_bufs[i]->committed    = true;
+        }
+
+        MTL4CommitOptions * options = [MTL4CommitOptions new];
+        [options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
+            if (all_signals) {
+                ggml_metal_event_complete_signals(all_signals, total_signals);
+                free(all_signals);
+            }
+
+            pthread_mutex_lock(&state->lock);
+            if (feedback.error) {
+                state->error = [feedback.error retain];
+            }
+            state->completed = true;
+            pthread_cond_broadcast(&state->cond);
+            pthread_mutex_unlock(&state->lock);
+
+            ggml_metal_commit_state_release(state);
+        }];
+
+        [dev->mtl_queue commit:raw_cbs count:count options:options];
+
+        [options release];
+    }
+
+    if (raw_cbs != raw_cbs_inline) {
+        free(raw_cbs);
+    }
+}
+
+void ggml_metal_cmd_buf_commit(ggml_metal_device_t dev, ggml_metal_cmd_buf_t cmd_buf, bool with_feedback) {
+    ggml_metal_cmd_buf_commit_n(dev, &cmd_buf, 1, with_feedback);
+}
+
+bool ggml_metal_cmd_buf_wait(ggml_metal_cmd_buf_t cmd_buf) {
+    if (!cmd_buf || !cmd_buf->commit_state) {
+        return true;
+    }
+
+    struct ggml_metal_commit_state * state = cmd_buf->commit_state;
+    pthread_mutex_lock(&state->lock);
+    while (!state->completed) {
+        pthread_cond_wait(&state->cond, &state->lock);
+    }
+    NSError * err = state->error;
+    pthread_mutex_unlock(&state->lock);
+
+    if (err) {
+        GGML_LOG_ERROR("%s: Metal 4 command buffer error: %s\n", __func__, [[err localizedDescription] UTF8String]);
+        return false;
+    }
+
+    return true;
+}
+
+bool ggml_metal_cmd_buf_is_committed(ggml_metal_cmd_buf_t cmd_buf) {
+    return cmd_buf && cmd_buf->committed;
+}
+
+void ggml_metal_cmd_buf_free(ggml_metal_cmd_buf_t cmd_buf) {
+    if (!cmd_buf) {
+        return;
+    }
+
+    if (cmd_buf->committed) {
+        ggml_metal_cmd_buf_wait(cmd_buf);
+    } else if (!cmd_buf->ended) {
+        [cmd_buf->obj endCommandBuffer];
+    }
+
+    const size_t n_inline = cmd_buf->n_const_bufs < GGML_METAL_CMD_BUF_INLINE_CONST
+        ? cmd_buf->n_const_bufs
+        : GGML_METAL_CMD_BUF_INLINE_CONST;
+    const size_t n_heap = cmd_buf->n_const_bufs > GGML_METAL_CMD_BUF_INLINE_CONST
+        ? cmd_buf->n_const_bufs - GGML_METAL_CMD_BUF_INLINE_CONST
+        : 0;
+
+    ggml_metal_device_release_cmd_resources(
+            cmd_buf->dev,
+            cmd_buf->obj,
+            cmd_buf->allocator,
+            cmd_buf->arg_table,
+            cmd_buf->const_bufs_inline,
+            n_inline,
+            cmd_buf->const_bufs_heap,
+            n_heap);
+
+    free(cmd_buf->const_bufs_heap);
+
+    ggml_metal_commit_state_release(cmd_buf->commit_state);
+
+    free(cmd_buf->signals);
+    free(cmd_buf);
+}
+
+void * ggml_metal_cmd_buf_get_obj(ggml_metal_cmd_buf_t cmd_buf) {
+    return cmd_buf ? cmd_buf->obj : nil;
+}
+
+void ggml_metal_cmd_buf_blit_copy(
+        ggml_metal_cmd_buf_t cmd_buf,
+        void * src_metal, size_t src_offs,
+        void * dst_metal, size_t dst_offs,
+        size_t size) {
+    @autoreleasepool {
+        id<MTL4ComputeCommandEncoder> encoder = [cmd_buf->obj computeCommandEncoder];
+
+        [encoder barrierAfterQueueStages:GGML_METAL_ALL_STAGES
+                            beforeStages:MTLStageBlit
+                       visibilityOptions:MTL4VisibilityOptionDevice];
+
+        [encoder copyFromBuffer:(id<MTLBuffer>) src_metal
+                   sourceOffset:src_offs
+                       toBuffer:(id<MTLBuffer>) dst_metal
+              destinationOffset:dst_offs
+                           size:size];
+
+        [encoder barrierAfterStages:MTLStageBlit
+                  beforeQueueStages:GGML_METAL_ALL_STAGES
+                  visibilityOptions:MTL4VisibilityOptionDevice];
+
+        [encoder endEncoding];
+    }
+}
+
+void ggml_metal_cmd_buf_blit_fill(
+        ggml_metal_cmd_buf_t cmd_buf,
+        void * dst_metal, size_t dst_offs,
+        size_t size, uint8_t value) {
+    @autoreleasepool {
+        id<MTL4ComputeCommandEncoder> encoder = [cmd_buf->obj computeCommandEncoder];
+
+        [encoder barrierAfterQueueStages:GGML_METAL_ALL_STAGES
+                            beforeStages:MTLStageBlit
+                       visibilityOptions:MTL4VisibilityOptionDevice];
+
+        [encoder fillBuffer:(id<MTLBuffer>) dst_metal
+                      range:NSMakeRange(dst_offs, size)
+                      value:value];
+
+        [encoder barrierAfterStages:MTLStageBlit
+                  beforeQueueStages:GGML_METAL_ALL_STAGES
+                  visibilityOptions:MTL4VisibilityOptionDevice];
+
+        [encoder endEncoding];
+    }
+}
+
+//
+// MTLTensor wrapper (Metal 4 inline ML & ML pass tensor resource)
+//
+
+struct ggml_metal_tensor {
+    ggml_metal_device_t dev;
+    id<MTLTensor>       obj;
+};
+
+static MTLTensorDataType ggml_metal_tensor_data_type(enum ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_F32:  return MTLTensorDataTypeFloat32;
+        case GGML_TYPE_F16:  return MTLTensorDataTypeFloat16;
+        case GGML_TYPE_BF16: return MTLTensorDataTypeBFloat16;
+        case GGML_TYPE_I8:   return MTLTensorDataTypeInt8;
+        case GGML_TYPE_I16:  return MTLTensorDataTypeInt16;
+        case GGML_TYPE_I32:  return MTLTensorDataTypeInt32;
+        case GGML_TYPE_F8_E4M3:
+            if (@available(macOS 27.0, *)) {
+                return MTLTensorDataTypeMetalFloat8E4M3;
+            }
+            return MTLTensorDataTypeNone;
+        default:
+            return MTLTensorDataTypeNone;
+    }
+}
+
+static MTLTensorExtents * ggml_metal_tensor_extents(const int64_t * values, size_t rank) {
+    if (rank > MTL_TENSOR_MAX_RANK) {
+        return nil;
+    }
+
+    NSInteger ns_vals[MTL_TENSOR_MAX_RANK];
+    for (size_t i = 0; i < rank; ++i) {
+        ns_vals[i] = (NSInteger) values[i];
+    }
+
+    return [[MTLTensorExtents alloc] initWithRank:rank values:(rank > 0 ? ns_vals : NULL)];
+}
+
+ggml_metal_tensor_t ggml_metal_tensor_init(
+        ggml_metal_device_t dev,
+        enum ggml_type type,
+        const int64_t * dims,
+        size_t rank,
+        bool for_ml) {
+    const MTLTensorDataType dtype = ggml_metal_tensor_data_type(type);
+    if (dtype == MTLTensorDataTypeNone) {
+        GGML_LOG_ERROR("%s: unsupported tensor data type %s\n", __func__, ggml_type_name(type));
+        return NULL;
+    }
+
+    id<MTLTensor> tensor = nil;
+
+    @autoreleasepool {
+        MTLTensorExtents * extents = ggml_metal_tensor_extents(dims, rank);
+        if (!extents) {
+            return NULL;
+        }
+
+        MTLTensorDescriptor * desc = [MTLTensorDescriptor new];
+        desc.dimensions  = extents;
+        desc.dataType    = dtype;
+        desc.usage       = MTLTensorUsageCompute | (for_ml ? MTLTensorUsageMachineLearning : 0);
+        desc.storageMode = dev->props.use_shared_buffers ? MTLStorageModeShared : MTLStorageModePrivate;
+
+        NSError * error = nil;
+        tensor = [dev->mtl_device newTensorWithDescriptor:desc error:&error];
+
+        [desc release];
+        [extents release];
+
+        if (!tensor) {
+            GGML_LOG_ERROR("%s: failed to create MTLTensor: %s\n", __func__,
+                           error ? [[error description] UTF8String] : "unknown error");
+            return NULL;
+        }
+    }
+
+    ggml_metal_device_rset_add_alloc(dev, tensor);
+
+    ggml_metal_tensor_t res = calloc(1, sizeof(struct ggml_metal_tensor));
+    res->dev = dev;
+    res->obj = tensor;
+    return res;
+}
+
+ggml_metal_tensor_t ggml_metal_tensor_init_from_buffer(
+        ggml_metal_device_t dev,
+        struct ggml_metal_buffer_id buffer,
+        enum ggml_type type,
+        const int64_t * dims,
+        const int64_t * strides,
+        size_t rank,
+        bool for_ml) {
+    if (!buffer.metal) {
+        return NULL;
+    }
+
+    const MTLTensorDataType dtype = ggml_metal_tensor_data_type(type);
+    if (dtype == MTLTensorDataTypeNone) {
+        GGML_LOG_ERROR("%s: unsupported tensor data type %s\n", __func__, ggml_type_name(type));
+        return NULL;
+    }
+
+    id<MTLTensor> tensor = nil;
+
+    @autoreleasepool {
+        MTLTensorExtents * dim_extents = ggml_metal_tensor_extents(dims, rank);
+        if (!dim_extents) {
+            return NULL;
+        }
+
+        MTLTensorExtents * stride_extents = nil;
+        if (strides) {
+            stride_extents = ggml_metal_tensor_extents(strides, rank);
+            if (!stride_extents) {
+                [dim_extents release];
+                return NULL;
+            }
+        }
+
+        id<MTLBuffer> mtl_buf = (id<MTLBuffer>) buffer.metal;
+
+        MTLTensorDescriptor * desc = [MTLTensorDescriptor new];
+        desc.dimensions  = dim_extents;
+        desc.strides     = stride_extents;
+        desc.dataType    = dtype;
+        desc.usage       = MTLTensorUsageCompute | (for_ml ? MTLTensorUsageMachineLearning : 0);
+        desc.storageMode = mtl_buf.storageMode;
+
+        NSError * error = nil;
+        tensor = [mtl_buf newTensorWithDescriptor:desc offset:buffer.offs error:&error];
+
+        [desc release];
+        [stride_extents release];
+        [dim_extents release];
+
+        if (!tensor) {
+            GGML_LOG_ERROR("%s: failed to create buffer-backed MTLTensor: %s\n", __func__,
+                           error ? [[error description] UTF8String] : "unknown error");
+            return NULL;
+        }
+    }
+
+    ggml_metal_device_rset_add_alloc(dev, tensor);
+
+    ggml_metal_tensor_t res = calloc(1, sizeof(struct ggml_metal_tensor));
+    res->dev = dev;
+    res->obj = tensor;
+    return res;
+}
+
+void ggml_metal_tensor_free(ggml_metal_tensor_t tensor) {
+    if (!tensor) {
+        return;
+    }
+
+    ggml_metal_device_rset_rm_alloc(tensor->dev, tensor->obj);
+    [tensor->obj release];
+    free(tensor);
+}
+
+void * ggml_metal_tensor_get_obj(ggml_metal_tensor_t tensor) {
+    return tensor ? tensor->obj : nil;
+}
+
+//
+// MTL4ComputeCommandEncoder wrapper
 //
 
 struct ggml_metal_encoder {
-    id<MTLComputeCommandEncoder> obj;
+    ggml_metal_cmd_buf_t          cmd_buf;
+    id<MTL4ComputeCommandEncoder> obj;
+    id<MTL4ArgumentTable>         arg_table;
+    bool                          concurrent;
+    bool                          has_dispatched;
 };
 
-ggml_metal_encoder_t ggml_metal_encoder_init(ggml_metal_cmd_buf_t cmd_buf_raw, bool concurrent) {
+ggml_metal_encoder_t ggml_metal_encoder_init(ggml_metal_cmd_buf_t cmd_buf, bool concurrent) {
     ggml_metal_encoder_t res = calloc(1, sizeof(struct ggml_metal_encoder));
 
-    id<MTLCommandBuffer> cmd_buf = (id<MTLCommandBuffer>) cmd_buf_raw;
+    res->cmd_buf        = cmd_buf;
+    res->arg_table      = cmd_buf->arg_table;
+    res->concurrent     = concurrent;
+    res->has_dispatched = false;
 
-    if (concurrent) {
-        res->obj = [cmd_buf computeCommandEncoderWithDispatchType: MTLDispatchTypeConcurrent];
-    } else {
-        res->obj = [cmd_buf computeCommandEncoder];
+    @autoreleasepool {
+        res->obj = [[cmd_buf->obj computeCommandEncoder] retain];
+        [res->obj setArgumentTable:res->arg_table];
+
+        // narrow consumer barrier: prior blit/ML passes emit producer barriers, so compute only waits on prior dispatch
+        [res->obj barrierAfterQueueStages:MTLStageDispatch
+                             beforeStages:MTLStageDispatch
+                        visibilityOptions:MTL4VisibilityOptionDevice];
     }
-
-    [res->obj retain];
 
     return res;
 }
@@ -870,7 +1589,7 @@ void ggml_metal_encoder_debug_group_push(ggml_metal_encoder_t encoder, const cha
     }
 }
 
-void ggml_metal_encoder_debug_group_pop (ggml_metal_encoder_t encoder) {
+void ggml_metal_encoder_debug_group_pop(ggml_metal_encoder_t encoder) {
     [encoder->obj popDebugGroup];
 }
 
@@ -883,52 +1602,323 @@ void ggml_metal_encoder_set_pipeline(ggml_metal_encoder_t encoder, struct ggml_m
 }
 
 void ggml_metal_encoder_set_bytes(ggml_metal_encoder_t encoder, void * data, size_t size, int idx) {
-    [encoder->obj setBytes:data length:size atIndex:idx];
+    const MTLGPUAddress addr = ggml_metal_cmd_buf_alloc_const(encoder->cmd_buf, data, size);
+    [encoder->arg_table setAddress:addr atIndex:idx];
 }
 
 void ggml_metal_encoder_set_buffer(ggml_metal_encoder_t encoder, struct ggml_metal_buffer_id buffer, int idx) {
-    [encoder->obj setBuffer:buffer.metal offset:buffer.offs atIndex:idx];
+    if (buffer.gpu_addr) {
+        [encoder->arg_table setAddress:(buffer.gpu_addr + buffer.offs) atIndex:idx];
+    } else if (buffer.metal) {
+        id<MTLBuffer> mtl_buf = (id<MTLBuffer>) buffer.metal;
+        [encoder->arg_table setAddress:(mtl_buf.gpuAddress + buffer.offs) atIndex:idx];
+    } else {
+        [encoder->arg_table setAddress:0 atIndex:idx];
+    }
+}
+
+void ggml_metal_encoder_set_tensor(ggml_metal_encoder_t encoder, ggml_metal_tensor_t tensor, int idx) {
+    if (tensor && tensor->obj) {
+        [encoder->arg_table setResource:tensor->obj.gpuResourceID atBufferIndex:idx];
+    } else {
+        [encoder->arg_table setAddress:0 atIndex:idx];
+    }
 }
 
 void ggml_metal_encoder_set_threadgroup_memory_size(ggml_metal_encoder_t encoder, size_t size, int idx) {
-    // ref: https://developer.apple.com/documentation/metal/mtlcomputecommandencoder/setthreadgroupmemorylength(_:index:)
     GGML_ASSERT(size % 16 == 0);
 
     [encoder->obj setThreadgroupMemoryLength:size atIndex:idx];
 }
 
 void ggml_metal_encoder_dispatch_threadgroups(ggml_metal_encoder_t encoder, int tg0, int tg1, int tg2, int tptg0, int tptg1, int tptg2) {
+    // Metal 4 compute encoders dispatch concurrently by default; serialize explicitly when concurrency is disabled
+    if (!encoder->concurrent && encoder->has_dispatched) {
+        [encoder->obj barrierAfterEncoderStages:MTLStageDispatch
+                            beforeEncoderStages:MTLStageDispatch
+                              visibilityOptions:MTL4VisibilityOptionDevice];
+    }
+
     [encoder->obj dispatchThreadgroups:MTLSizeMake(tg0, tg1, tg2) threadsPerThreadgroup:MTLSizeMake(tptg0, tptg1, tptg2)];
+    encoder->has_dispatched = true;
+}
+
+void ggml_metal_encoder_copy_tensor(
+        ggml_metal_encoder_t encoder,
+        ggml_metal_tensor_t src, const int64_t * src_origin, const int64_t * src_dims,
+        ggml_metal_tensor_t dst, const int64_t * dst_origin, const int64_t * dst_dims,
+        size_t rank) {
+    @autoreleasepool {
+        MTLTensorExtents * e_src_orig = ggml_metal_tensor_extents(src_origin, rank);
+        MTLTensorExtents * e_src_dims = ggml_metal_tensor_extents(src_dims,   rank);
+        MTLTensorExtents * e_dst_orig = ggml_metal_tensor_extents(dst_origin, rank);
+        MTLTensorExtents * e_dst_dims = ggml_metal_tensor_extents(dst_dims,   rank);
+
+        [encoder->obj barrierAfterEncoderStages:MTLStageDispatch
+                            beforeEncoderStages:MTLStageBlit
+                              visibilityOptions:MTL4VisibilityOptionDevice];
+
+        [encoder->obj copyFromTensor:src->obj
+                        sourceOrigin:e_src_orig
+                    sourceDimensions:e_src_dims
+                            toTensor:dst->obj
+                   destinationOrigin:e_dst_orig
+               destinationDimensions:e_dst_dims];
+
+        [encoder->obj barrierAfterEncoderStages:MTLStageBlit
+                            beforeEncoderStages:MTLStageDispatch
+                              visibilityOptions:MTL4VisibilityOptionDevice];
+
+        [e_src_orig release];
+        [e_src_dims release];
+        [e_dst_orig release];
+        [e_dst_dims release];
+    }
 }
 
 void ggml_metal_encoder_memory_barrier(ggml_metal_encoder_t encoder) {
-    [encoder->obj memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    [encoder->obj barrierAfterEncoderStages:MTLStageDispatch
+                        beforeEncoderStages:MTLStageDispatch
+                          visibilityOptions:MTL4VisibilityOptionDevice];
 }
 
 void ggml_metal_encoder_end_encoding(ggml_metal_encoder_t encoder) {
+    // subsequent compute/blit/ML encoders emit their own consumer barriers against MTLStageDispatch
     [encoder->obj endEncoding];
 }
 
-struct ggml_metal_device {
-    id<MTLDevice> mtl_device;
+//
+// MTL4MachineLearningPipelineState & MTL4MachineLearningCommandEncoder wrappers
+//
 
-    // a single global queue shared by all Metal backends
-    // technically not needed for devices with unified memory, but enables discrete GPUs support
-    // ref: https://github.com/ggml-org/llama.cpp/pull/15906
-    id<MTLCommandQueue> mtl_queue;
-
-    ggml_metal_rsets_t rsets;
-
-    ggml_metal_library_t library;
-
-    struct ggml_metal_device_props props;
-
-    // shared fusion debugging context
-    struct ggml_metal_fusion_info * finfo;
-
-    // virtual address for GPU memory allocations
-    atomic_uintptr_t addr_virt;
+struct ggml_metal_ml_pipeline {
+    ggml_metal_device_t                 dev;
+    id<MTL4MachineLearningPipelineState> obj;
+    id<MTLHeap>                         intermediates_heap;
 };
+
+ggml_metal_ml_pipeline_t ggml_metal_ml_pipeline_init_from_library(
+        ggml_metal_device_t dev,
+        void * mtl_library,
+        const char * func_name,
+        const int64_t * const * input_dims,
+        const size_t * input_ranks,
+        size_t n_inputs) {
+    if (!mtl_library || !func_name) {
+        return NULL;
+    }
+
+    id<MTL4MachineLearningPipelineState> state = nil;
+    id<MTLHeap> heap = nil;
+
+    @autoreleasepool {
+        MTL4LibraryFunctionDescriptor * fn_desc = [MTL4LibraryFunctionDescriptor new];
+        fn_desc.library = (id<MTLLibrary>) mtl_library;
+        fn_desc.name    = [NSString stringWithUTF8String:func_name];
+
+        MTL4PipelineOptions * ppl_opts = [MTL4PipelineOptions new];
+        ppl_opts.shaderReflection = MTL4ShaderReflectionBindingInfo;
+
+        MTL4MachineLearningPipelineDescriptor * ml_desc = [MTL4MachineLearningPipelineDescriptor new];
+        ml_desc.label                             = fn_desc.name;
+        ml_desc.machineLearningFunctionDescriptor = fn_desc;
+        ml_desc.options                           = ppl_opts;
+
+        for (size_t i = 0; i < n_inputs; ++i) {
+            if (input_dims && input_dims[i] && input_ranks) {
+                MTLTensorExtents * ext = ggml_metal_tensor_extents(input_dims[i], input_ranks[i]);
+                if (ext) {
+                    [ml_desc setInputDimensions:ext atBufferIndex:(NSInteger) i];
+                    [ext release];
+                }
+            }
+        }
+
+        NSError * error = nil;
+        state = [dev->mtl_compiler newMachineLearningPipelineStateWithDescriptor:ml_desc error:&error];
+
+        [ml_desc release];
+        [ppl_opts release];
+        [fn_desc release];
+
+        if (!state) {
+            GGML_LOG_ERROR("%s: failed to create MTL4MachineLearningPipelineState '%s': %s\n",
+                           __func__, func_name, error ? [[error description] UTF8String] : "unknown error");
+            return NULL;
+        }
+
+        const NSUInteger heap_size = state.intermediatesHeapSize;
+        if (heap_size > 0) {
+            MTLHeapDescriptor * heap_desc = [MTLHeapDescriptor new];
+            heap_desc.type        = MTLHeapTypePlacement;
+            heap_desc.storageMode = MTLStorageModePrivate;
+            heap_desc.size        = heap_size;
+
+            heap = [dev->mtl_device newHeapWithDescriptor:heap_desc];
+            [heap_desc release];
+
+            if (!heap) {
+                GGML_LOG_ERROR("%s: failed to allocate ML intermediates heap (size = %lu)\n",
+                               __func__, (unsigned long) heap_size);
+                [state release];
+                return NULL;
+            }
+        }
+    }
+
+    ggml_metal_device_rset_add_alloc(dev, state);
+    if (heap) {
+        ggml_metal_device_rset_add_alloc(dev, heap);
+    }
+
+    ggml_metal_ml_pipeline_t res = calloc(1, sizeof(struct ggml_metal_ml_pipeline));
+    res->dev                = dev;
+    res->obj                = state;
+    res->intermediates_heap = heap;
+    return res;
+}
+
+ggml_metal_ml_pipeline_t ggml_metal_ml_pipeline_init_from_url(
+        ggml_metal_device_t dev,
+        const char * path,
+        const char * func_name,
+        const int64_t * const * input_dims,
+        const size_t * input_ranks,
+        size_t n_inputs) {
+    if (!path || !func_name) {
+        return NULL;
+    }
+
+    ggml_metal_ml_pipeline_t res = NULL;
+
+    @autoreleasepool {
+        NSURL * url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path]];
+        NSError * error = nil;
+        id<MTLLibrary> lib = [dev->mtl_device newLibraryWithURL:url error:&error];
+        if (!lib) {
+            GGML_LOG_ERROR("%s: failed to load ML library '%s': %s\n",
+                           __func__, path, error ? [[error description] UTF8String] : "unknown error");
+            return NULL;
+        }
+
+        res = ggml_metal_ml_pipeline_init_from_library(dev, lib, func_name, input_dims, input_ranks, n_inputs);
+        [lib release];
+    }
+
+    return res;
+}
+
+void ggml_metal_ml_pipeline_free(ggml_metal_ml_pipeline_t ml_ppl) {
+    if (!ml_ppl) {
+        return;
+    }
+
+    if (ml_ppl->intermediates_heap) {
+        ggml_metal_device_rset_rm_alloc(ml_ppl->dev, ml_ppl->intermediates_heap);
+        [ml_ppl->intermediates_heap release];
+    }
+
+    if (ml_ppl->obj) {
+        ggml_metal_device_rset_rm_alloc(ml_ppl->dev, ml_ppl->obj);
+        [ml_ppl->obj release];
+    }
+
+    free(ml_ppl);
+}
+
+size_t ggml_metal_ml_pipeline_intermediates_heap_size(ggml_metal_ml_pipeline_t ml_ppl) {
+    return ml_ppl && ml_ppl->obj ? (size_t) ml_ppl->obj.intermediatesHeapSize : 0;
+}
+
+struct ggml_metal_ml_encoder {
+    ggml_metal_cmd_buf_t                 cmd_buf;
+    id<MTL4MachineLearningCommandEncoder> obj;
+    id<MTL4ArgumentTable>                arg_table;
+};
+
+ggml_metal_ml_encoder_t ggml_metal_ml_encoder_init(ggml_metal_cmd_buf_t cmd_buf) {
+    ggml_metal_ml_encoder_t res = calloc(1, sizeof(struct ggml_metal_ml_encoder));
+
+    res->cmd_buf   = cmd_buf;
+    res->arg_table = cmd_buf->arg_table;
+
+    @autoreleasepool {
+        res->obj = [[cmd_buf->obj machineLearningCommandEncoder] retain];
+        if (!res->obj) {
+            GGML_ABORT("%s: failed to create MTL4MachineLearningCommandEncoder\n", __func__);
+        }
+
+        [res->obj setArgumentTable:res->arg_table];
+
+        // consumer barrier: wait for prior compute, blit, and ML passes on the queue
+        [res->obj barrierAfterQueueStages:GGML_METAL_ALL_STAGES
+                             beforeStages:MTLStageMachineLearning
+                        visibilityOptions:MTL4VisibilityOptionDevice];
+    }
+
+    return res;
+}
+
+void ggml_metal_ml_encoder_free(ggml_metal_ml_encoder_t encoder) {
+    if (!encoder) {
+        return;
+    }
+
+    [encoder->obj release];
+    free(encoder);
+}
+
+void ggml_metal_ml_encoder_debug_group_push(ggml_metal_ml_encoder_t encoder, const char * name) {
+    @autoreleasepool {
+        [encoder->obj pushDebugGroup:[NSString stringWithCString:name encoding:NSUTF8StringEncoding]];
+    }
+}
+
+void ggml_metal_ml_encoder_debug_group_pop(ggml_metal_ml_encoder_t encoder) {
+    [encoder->obj popDebugGroup];
+}
+
+void ggml_metal_ml_encoder_set_pipeline(ggml_metal_ml_encoder_t encoder, ggml_metal_ml_pipeline_t pipeline) {
+    GGML_ASSERT(pipeline && pipeline->obj);
+    [encoder->obj setPipelineState:pipeline->obj];
+}
+
+void ggml_metal_ml_encoder_set_tensor(ggml_metal_ml_encoder_t encoder, ggml_metal_tensor_t tensor, int idx) {
+    if (tensor && tensor->obj) {
+        [encoder->arg_table setResource:tensor->obj.gpuResourceID atBufferIndex:idx];
+    } else {
+        [encoder->arg_table setAddress:0 atIndex:idx];
+    }
+}
+
+void ggml_metal_ml_encoder_set_buffer(ggml_metal_ml_encoder_t encoder, struct ggml_metal_buffer_id buffer, int idx) {
+    if (buffer.metal) {
+        id<MTLBuffer> mtl_buf = (id<MTLBuffer>) buffer.metal;
+        [encoder->arg_table setAddress:(mtl_buf.gpuAddress + buffer.offs) atIndex:idx];
+    } else {
+        [encoder->arg_table setAddress:0 atIndex:idx];
+    }
+}
+
+void ggml_metal_ml_encoder_dispatch_network(ggml_metal_ml_encoder_t encoder, ggml_metal_ml_pipeline_t pipeline) {
+    GGML_ASSERT(pipeline && pipeline->obj);
+    [encoder->obj dispatchNetworkWithIntermediatesHeap:pipeline->intermediates_heap];
+}
+
+void ggml_metal_ml_encoder_barrier(ggml_metal_ml_encoder_t encoder) {
+    [encoder->obj barrierAfterEncoderStages:MTLStageMachineLearning
+                        beforeEncoderStages:MTLStageMachineLearning
+                          visibilityOptions:MTL4VisibilityOptionDevice];
+}
+
+void ggml_metal_ml_encoder_end_encoding(ggml_metal_ml_encoder_t encoder) {
+    // producer barrier: make ML outputs visible to subsequent compute, blit, and ML passes
+    [encoder->obj barrierAfterStages:MTLStageMachineLearning
+                   beforeQueueStages:GGML_METAL_ALL_STAGES
+                   visibilityOptions:MTL4VisibilityOptionDevice];
+
+    [encoder->obj endEncoding];
+}
 
 //
 // MTLResidenceSet wrapper
@@ -952,30 +1942,27 @@ struct ggml_metal_rsets {
     dispatch_group_t d_group;
 };
 
-#if defined(GGML_METAL_HAS_RESIDENCY_SETS)
 static void ggml_metal_dummy_work(ggml_metal_device_t dev) {
     if (dev->mtl_queue == nil) {
         return;
     }
 
     @autoreleasepool {
-        // perform a minimal dummy operation on the GPU
+        // perform a minimal dummy operation on the GPU via Metal 4 compute/blit encoder
         id<MTLBuffer> buf = [dev->mtl_device newBufferWithLength:1 options:MTLResourceStorageModePrivate];
-        id<MTLCommandBuffer> cmd_buf = [dev->mtl_queue commandBuffer];
+        ggml_metal_device_rset_add_alloc(dev, buf);
 
-        {
-            id<MTLBlitCommandEncoder> encoder = [cmd_buf blitCommandEncoder];
+        ggml_metal_cmd_buf_t cmd_buf = ggml_metal_cmd_buf_init(dev);
+        ggml_metal_cmd_buf_blit_fill(cmd_buf, buf, 0, 1, 0);
+        ggml_metal_cmd_buf_end(cmd_buf);
+        ggml_metal_cmd_buf_commit(dev, cmd_buf, true);
+        ggml_metal_cmd_buf_wait(cmd_buf);
+        ggml_metal_cmd_buf_free(cmd_buf);
 
-            [encoder fillBuffer:buf range:NSMakeRange(0, 1) value:0];
-
-            [encoder endEncoding];
-        }
-
-        [cmd_buf commit];
+        ggml_metal_device_rset_rm_alloc(dev, buf);
         [buf release];
     }
 }
-#endif
 
 ggml_metal_rsets_t ggml_metal_rsets_init(ggml_metal_device_t dev) {
     ggml_metal_rsets_t res = calloc(1, sizeof(struct ggml_metal_rsets));
@@ -1009,35 +1996,27 @@ ggml_metal_rsets_t ggml_metal_rsets_init(ggml_metal_device_t dev) {
     // the requests stop after a certain amount of time (keep_alive_s) of inactivity
     dispatch_queue_t d_queue = dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0);
     dispatch_group_async(res->d_group, d_queue, ^{
-#if defined(GGML_METAL_HAS_RESIDENCY_SETS)
-        if (@available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, *)) {
-              while (!atomic_load_explicit(&res->d_stop, memory_order_relaxed)) {
-                  if (atomic_load_explicit(&res->d_loop, memory_order_relaxed) > 0) {
-                      [res->lock lock];
+        while (!atomic_load_explicit(&res->d_stop, memory_order_relaxed)) {
+            if (atomic_load_explicit(&res->d_loop, memory_order_relaxed) > 0) {
+                [res->lock lock];
 
-                      for (int i = 0; i < (int) res->data.count; ++i) {
-                          [res->data[i] requestResidency];
-                      }
+                for (int i = 0; i < (int) res->data.count; ++i) {
+                    [res->data[i] requestResidency];
+                }
 
-                      atomic_fetch_sub_explicit(&res->d_loop, 1, memory_order_relaxed);
+                atomic_fetch_sub_explicit(&res->d_loop, 1, memory_order_relaxed);
 
-                      [res->lock unlock];
-                  }
+                [res->lock unlock];
+            }
 
-                  usleep(res->time_per_loop_ms * 1000);
-              }
+            usleep(res->time_per_loop_ms * 1000);
         }
-#endif
     });
 
-#if defined(GGML_METAL_HAS_RESIDENCY_SETS)
-    if (@available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, *)) {
-        // workaround for residency set memory not being released if no GPU operation occurs
-        // https://developer.apple.com/forums/thread/839089
-        // https://github.com/ggml-org/llama.cpp/issues/25937
-        ggml_metal_dummy_work(dev);
-    }
-#endif
+    // workaround for residency set memory not being released if no GPU operation occurs
+    // https://developer.apple.com/forums/thread/839089
+    // https://github.com/ggml-org/llama.cpp/issues/25937
+    ggml_metal_dummy_work(dev);
 
     return res;
 }
@@ -1119,7 +2098,7 @@ const char * ggml_metal_device_id_token(enum ggml_metal_device_id id) {
 }
 
 static bool ggml_metal_has_tensor(id<MTLDevice> device) {
-    if (![device supportsFamily:MTLGPUFamilyMetal4_GGML]) {
+    if (![device supportsFamily:MTLGPUFamilyMetal4]) {
         return false;
     }
 
@@ -1137,12 +2116,66 @@ static bool ggml_metal_has_tensor(id<MTLDevice> device) {
     // - M4, M4 Max: no significant difference
     //
     // TODO: try to update the tensor API kernels to at least match the simdgroup performance
-    if ([device supportsFamily:MTLGPUFamilyApple10_GGML]) {
+    if ([device supportsFamily:MTLGPUFamilyApple10]) {
         return true;
     }
 
     GGML_LOG_INFO("%s: tensor API disabled for pre-M5 and pre-A19 devices\n", __func__);
     return false;
+}
+
+// run a 16x16 inline ML matmul2d test using MTLTensor + MTL4ArgumentTable + MTL4ComputeCommandEncoder
+static bool ggml_metal_test_inline_ml(ggml_metal_device_t dev, const char * source, enum ggml_type elem_type) {
+    ggml_metal_library_t lib = ggml_metal_library_init_from_source(dev, source, false);
+    if (lib == NULL) {
+        return false;
+    }
+
+    struct ggml_metal_pipeline_with_params ppl = ggml_metal_library_compile_pipeline(lib, "dummy_kernel", "dummy_kernel", nil);
+    if (!ppl.pipeline) {
+        ggml_metal_library_free(lib);
+        return false;
+    }
+
+    bool ok = false;
+
+    const int64_t dims[2] = { 16, 16 };
+    ggml_metal_tensor_t tA = ggml_metal_tensor_init(dev, elem_type, dims, 2, false);
+    ggml_metal_tensor_t tB = ggml_metal_tensor_init(dev, elem_type, dims, 2, false);
+
+    id<MTLBuffer> bufC = [dev->mtl_device newBufferWithLength:(16 * 16 * sizeof(float))
+                                                     options:MTLResourceStorageModePrivate];
+    if (bufC) {
+        ggml_metal_device_rset_add_alloc(dev, bufC);
+    }
+
+    if (tA && tB && bufC) {
+        ggml_metal_cmd_buf_t cmd_buf = ggml_metal_cmd_buf_init(dev);
+        ggml_metal_encoder_t enc = ggml_metal_encoder_init(cmd_buf, true);
+
+        ggml_metal_encoder_set_pipeline(enc, ppl);
+        ggml_metal_encoder_set_tensor(enc, tA, 0);
+        ggml_metal_encoder_set_tensor(enc, tB, 1);
+        ggml_metal_encoder_set_buffer(enc, (struct ggml_metal_buffer_id) { bufC, 0, bufC.gpuAddress }, 2);
+        ggml_metal_encoder_dispatch_threadgroups(enc, 1, 1, 1, 32, 4, 1);
+        ggml_metal_encoder_end_encoding(enc);
+        ggml_metal_encoder_free(enc);
+
+        ggml_metal_cmd_buf_end(cmd_buf);
+        ggml_metal_cmd_buf_commit(dev, cmd_buf, true);
+        ok = ggml_metal_cmd_buf_wait(cmd_buf);
+        ggml_metal_cmd_buf_free(cmd_buf);
+    }
+
+    if (bufC) {
+        ggml_metal_device_rset_rm_alloc(dev, bufC);
+        [bufC release];
+    }
+    ggml_metal_tensor_free(tB);
+    ggml_metal_tensor_free(tA);
+    ggml_metal_library_free(lib);
+
+    return ok;
 }
 
 ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
@@ -1155,10 +2188,55 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
             dev->mtl_device = MTLCreateSystemDefaultDevice();
 
             if (dev->mtl_device) {
-                dev->mtl_queue = [dev->mtl_device newCommandQueue];
+                NSError * error = nil;
+
+                MTL4CommandQueueDescriptor * queue_desc = [MTL4CommandQueueDescriptor new];
+                queue_desc.label = @"ggml_metal4_queue";
+
+                dev->mtl_queue = [dev->mtl_device newMTL4CommandQueueWithDescriptor:queue_desc error:&error];
+                [queue_desc release];
+
                 if (dev->mtl_queue == nil) {
-                    GGML_LOG_ERROR("%s: error: failed to create command queue\n", __func__);
+                    GGML_LOG_ERROR("%s: error: failed to create MTL4CommandQueue: %s\n", __func__,
+                                   error ? [[error description] UTF8String] : "unknown error");
                 }
+
+                MTL4CompilerDescriptor * compiler_desc = [MTL4CompilerDescriptor new];
+                compiler_desc.label = @"ggml_metal4_compiler";
+
+                dev->mtl_compiler = [dev->mtl_device newCompilerWithDescriptor:compiler_desc error:&error];
+                [compiler_desc release];
+
+                if (dev->mtl_compiler == nil) {
+                    GGML_LOG_ERROR("%s: error: failed to create MTL4Compiler: %s\n", __func__,
+                                   error ? [[error description] UTF8String] : "unknown error");
+                }
+
+                // unified residency set attached to MTL4CommandQueue
+                dev->rset_lock = OS_UNFAIR_LOCK_INIT;
+                MTLResidencySetDescriptor * rset_desc = [MTLResidencySetDescriptor new];
+                rset_desc.label           = @"ggml_metal4_device_rset";
+                rset_desc.initialCapacity = 64;
+
+                dev->mtl_rset = [dev->mtl_device newResidencySetWithDescriptor:rset_desc error:&error];
+                [rset_desc release];
+
+                if (dev->mtl_rset == nil) {
+                    GGML_LOG_ERROR("%s: error: failed to create device MTLResidencySet: %s\n", __func__,
+                                   error ? [[error description] UTF8String] : "unknown error");
+                } else {
+                    [dev->mtl_rset commit];
+                    [dev->mtl_rset requestResidency];
+                    if (dev->mtl_queue) {
+                        [dev->mtl_queue addResidencySet:dev->mtl_rset];
+                    }
+                }
+
+                dev->pool_lock      = OS_UNFAIR_LOCK_INIT;
+                dev->cmd_buf_pool   = [[NSMutableArray alloc] init];
+                dev->alloc_pool     = [[NSMutableArray alloc] init];
+                dev->arg_table_pool = [[NSMutableArray alloc] init];
+                dev->const_buf_pool = [[NSMutableArray alloc] init];
 
                 dev->addr_virt = 0x000000400ULL;
 
@@ -1170,20 +2248,30 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
                 dev->props.device_virt = device;
 
                 dev->props.has_simdgroup_reduction  = [dev->mtl_device supportsFamily:MTLGPUFamilyApple7];
-                dev->props.has_simdgroup_reduction |= [dev->mtl_device supportsFamily:MTLGPUFamilyMetal3_GGML];
+                dev->props.has_simdgroup_reduction |= [dev->mtl_device supportsFamily:MTLGPUFamilyMetal3];
 
-                dev->props.has_simdgroup_mm = [dev->mtl_device supportsFamily:MTLGPUFamilyApple7];
+                dev->props.has_simdgroup_mm   = [dev->mtl_device supportsFamily:MTLGPUFamilyApple7];
                 dev->props.has_unified_memory = dev->mtl_device.hasUnifiedMemory;
 
-                dev->props.has_bfloat  = [dev->mtl_device supportsFamily:MTLGPUFamilyMetal3_GGML];
+                dev->props.has_bfloat  = [dev->mtl_device supportsFamily:MTLGPUFamilyMetal3];
                 dev->props.has_bfloat |= [dev->mtl_device supportsFamily:MTLGPUFamilyApple6];
                 if (getenv("GGML_METAL_BF16_DISABLE") != NULL) {
                     dev->props.has_bfloat = false;
                 }
 
+                dev->props.use_residency_sets = getenv("GGML_METAL_NO_RESIDENCY") == nil;
+
+                dev->props.use_shared_buffers = dev->props.has_unified_memory;
+                if (getenv("GGML_METAL_SHARED_BUFFERS_DISABLE") != NULL) {
+                    dev->props.use_shared_buffers = false;
+                }
+                if (getenv("GGML_METAL_SHARED_BUFFERS_ENABLE") != NULL) {
+                    dev->props.use_shared_buffers = true;
+                }
+
                 dev->props.has_tensor = ggml_metal_has_tensor(dev->mtl_device);
 
-                // double-check that the tensor API compiles
+                // verify inline ML tensor operations (mpp::tensor_ops::matmul2d + MTLTensor)
                 if (dev->props.has_tensor) {
                     const char * src_tensor_f16 = "\n"
                         "#include <metal_stdlib> \n"
@@ -1217,23 +2305,13 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
                         "    cT.store(tC); \n"
                         "}";
 
-                    GGML_LOG_INFO("%s: testing tensor API for f16 support\n", __func__);
-                    ggml_metal_library_t lib = ggml_metal_library_init_from_source(dev, src_tensor_f16, false);
-                    if (lib == NULL) {
+                    GGML_LOG_INFO("%s: testing Metal 4 inline ML tensor API for f16 support\n", __func__);
+                    if (!ggml_metal_test_inline_ml(dev, src_tensor_f16, GGML_TYPE_F16)) {
                         GGML_LOG_WARN("%s: - the tensor API is not supported in this environment - disabling\n", __func__);
                         dev->props.has_tensor = false;
-                    } else {
-                        struct ggml_metal_pipeline_with_params ppl = ggml_metal_library_compile_pipeline(lib, "dummy_kernel", "dummy_kernel", nil);
-                        if (!ppl.pipeline) {
-                            GGML_LOG_WARN("%s: - the tensor API is not supported in this environment - disabling\n", __func__);
-                            dev->props.has_tensor = false;
-                        }
-
-                        ggml_metal_library_free(lib);
                     }
                 }
 
-                // try to compile a dummy kernel to determine if the tensor API is supported for bfloat
                 if (dev->props.has_tensor && dev->props.has_bfloat) {
                     const char * src_tensor_bf16 = "\n"
                         "#include <metal_stdlib> \n"
@@ -1267,37 +2345,11 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
                         "    cT.store(tC); \n"
                         "}";
 
-                    GGML_LOG_INFO("%s: testing tensor API for bfloat support\n", __func__);
-                    ggml_metal_library_t lib = ggml_metal_library_init_from_source(dev, src_tensor_bf16, false);
-                    if (lib == NULL) {
+                    GGML_LOG_INFO("%s: testing Metal 4 inline ML tensor API for bfloat support\n", __func__);
+                    if (!ggml_metal_test_inline_ml(dev, src_tensor_bf16, GGML_TYPE_BF16)) {
                         GGML_LOG_WARN("%s: - the tensor API does not support bfloat - disabling bfloat support\n", __func__);
                         dev->props.has_bfloat = false;
-                    } else {
-                        struct ggml_metal_pipeline_with_params ppl = ggml_metal_library_compile_pipeline(lib, "dummy_kernel", "dummy_kernel", nil);
-                        if (!ppl.pipeline) {
-                            GGML_LOG_WARN("%s: - the tensor API does not support bfloat - disabling bfloat support\n", __func__);
-                            dev->props.has_bfloat = false;
-                        }
-
-                        ggml_metal_library_free(lib);
                     }
-                }
-
-                dev->props.use_residency_sets = true;
-#if defined(GGML_METAL_HAS_RESIDENCY_SETS)
-                dev->props.use_residency_sets = getenv("GGML_METAL_NO_RESIDENCY") == nil;
-#endif
-
-                dev->props.use_shared_buffers = dev->props.has_unified_memory;
-#if TARGET_OS_OSX && TARGET_CPU_X86_64
-                // In case of eGPU, shared memory may be preferable.
-                dev->props.use_shared_buffers |= [dev->mtl_device location] == MTLDeviceLocationExternal;
-#endif
-                if (getenv("GGML_METAL_SHARED_BUFFERS_DISABLE") != NULL) {
-                    dev->props.use_shared_buffers = false;
-                }
-                if (getenv("GGML_METAL_SHARED_BUFFERS_ENABLE") != NULL) {
-                    dev->props.use_shared_buffers = true;
                 }
 
                 dev->props.device_id = ggml_metal_device_id_parse([[dev->mtl_device name] UTF8String]);
@@ -1306,11 +2358,7 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
 
                 dev->props.max_buffer_size            = dev->mtl_device.maxBufferLength;
                 dev->props.max_theadgroup_memory_size = dev->mtl_device.maxThreadgroupMemoryLength;
-                if (@available(macOS 10.12, iOS 16.0, *)) {
-                    dev->props.max_working_set_size   = dev->mtl_device.recommendedMaxWorkingSetSize;
-                } else {
-                    dev->props.max_working_set_size   = dev->mtl_device.maxBufferLength;
-                }
+                dev->props.max_working_set_size       = dev->mtl_device.recommendedMaxWorkingSetSize;
 
                 {
                     const char * val = getenv("GGML_METAL_FUSION_DEBUG");
@@ -1335,6 +2383,7 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
 
                 if (dev->props.use_residency_sets) {
                     dev->rsets = ggml_metal_rsets_init(dev);
+                    ggml_metal_device_rsets_add(dev, dev->mtl_rset);
                 } else {
                     dev->rsets = nil;
                 }
@@ -1342,9 +2391,6 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
                 // print MTL GPU family:
                 GGML_LOG_INFO("%s: GPU name:   %s (%s)\n", __func__, dev->props.name, dev->props.desc);
 
-                // determine max supported GPU family
-                // https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf
-                // https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf
                 {
                     for (int i = MTLGPUFamilyApple1 + 20; i >= MTLGPUFamilyApple1; --i) {
                         if ([dev->mtl_device supportsFamily:i]) {
@@ -1354,18 +2400,9 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
                         }
                     }
 
-#if TARGET_CPU_X86_64
-                    for (int i = MTLGPUFamilyCommon1 + 5; i >= MTLGPUFamilyCommon1; --i) {
+                    for (int i = MTLGPUFamilyMetal3 + 5; i >= MTLGPUFamilyMetal3; --i) {
                         if ([dev->mtl_device supportsFamily:i]) {
-                            GGML_LOG_INFO("%s: GPU family: MTLGPUFamilyCommon%d (%d)\n", __func__, i - (int) MTLGPUFamilyCommon1 + 1, i);
-                            break;
-                        }
-                    }
-#endif
-
-                    for (int i = MTLGPUFamilyMetal3_GGML + 5; i >= MTLGPUFamilyMetal3_GGML; --i) {
-                        if ([dev->mtl_device supportsFamily:i]) {
-                            GGML_LOG_INFO("%s: GPU family: MTLGPUFamilyMetal%d  (%d)\n", __func__, i - (int) MTLGPUFamilyMetal3_GGML + 3, i);
+                            GGML_LOG_INFO("%s: GPU family: MTLGPUFamilyMetal%d  (%d)\n", __func__, i - (int) MTLGPUFamilyMetal3 + 3, i);
                             break;
                         }
                     }
@@ -1378,12 +2415,7 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
                 GGML_LOG_INFO("%s: has tensor            = %s\n", __func__, dev->props.has_tensor              ? "true" : "false");
                 GGML_LOG_INFO("%s: use residency sets    = %s\n", __func__, dev->props.use_residency_sets      ? "true" : "false");
                 GGML_LOG_INFO("%s: use shared buffers    = %s\n", __func__, dev->props.use_shared_buffers      ? "true" : "false");
-
-#if TARGET_OS_OSX || (TARGET_OS_IOS && __clang_major__ >= 15)
-                if (@available(macOS 10.12, iOS 16.0, *)) {
-                    GGML_LOG_INFO("%s: recommendedMaxWorkingSetSize  = %8.2f MB\n", __func__, dev->props.max_working_set_size / 1e6);
-                }
-#endif
+                GGML_LOG_INFO("%s: recommendedMaxWorkingSetSize  = %8.2f MB\n", __func__, dev->props.max_working_set_size / 1e6);
             }
         }
     }
@@ -1397,10 +2429,57 @@ void ggml_metal_device_free(ggml_metal_device_t dev) {
     @autoreleasepool {
         ggml_metal_fusion_info_free(dev->finfo);
 
-        ggml_metal_rsets_free(dev->rsets);
+        if (dev->rsets) {
+            ggml_metal_device_rsets_rm(dev, dev->mtl_rset);
+            ggml_metal_rsets_free(dev->rsets);
+            dev->rsets = NULL;
+        }
+
+        if (dev->const_buf_pool) {
+            for (id<MTLBuffer> buf in dev->const_buf_pool) {
+                ggml_metal_device_rset_rm_alloc(dev, buf);
+            }
+            [dev->const_buf_pool removeAllObjects];
+            [dev->const_buf_pool release];
+            dev->const_buf_pool = nil;
+        }
+
+        if (dev->arg_table_pool) {
+            [dev->arg_table_pool removeAllObjects];
+            [dev->arg_table_pool release];
+            dev->arg_table_pool = nil;
+        }
+
+        if (dev->alloc_pool) {
+            [dev->alloc_pool removeAllObjects];
+            [dev->alloc_pool release];
+            dev->alloc_pool = nil;
+        }
+
+        if (dev->cmd_buf_pool) {
+            [dev->cmd_buf_pool removeAllObjects];
+            [dev->cmd_buf_pool release];
+            dev->cmd_buf_pool = nil;
+        }
 
         ggml_metal_library_free(dev->library);
         dev->library = NULL;
+
+        if (dev->mtl_rset) {
+            if (dev->mtl_queue) {
+                [dev->mtl_queue removeResidencySet:dev->mtl_rset];
+            }
+            [dev->mtl_rset endResidency];
+            [dev->mtl_rset removeAllAllocations];
+            [dev->mtl_rset commit];
+            [dev->mtl_rset release];
+            dev->mtl_rset = nil;
+        }
+
+        if (dev->mtl_compiler) {
+            [dev->mtl_compiler release];
+            dev->mtl_compiler = nil;
+        }
 
         if (dev->mtl_queue) {
             [dev->mtl_queue release];
@@ -1424,16 +2503,18 @@ void * ggml_metal_device_get_queue(ggml_metal_device_t dev) {
     return dev->mtl_queue;
 }
 
+void * ggml_metal_device_get_compiler(ggml_metal_device_t dev) {
+    return dev->mtl_compiler;
+}
+
 ggml_metal_library_t ggml_metal_device_get_library(ggml_metal_device_t dev) {
     return dev->library;
 }
 
 void ggml_metal_device_rsets_add(ggml_metal_device_t dev, ggml_metal_rset_t rset) {
-    if (rset == nil) {
+    if (rset == nil || dev->rsets == NULL) {
         return;
     }
-
-    GGML_ASSERT(dev->rsets);
 
     [dev->rsets->lock lock];
 
@@ -1443,17 +2524,37 @@ void ggml_metal_device_rsets_add(ggml_metal_device_t dev, ggml_metal_rset_t rset
 }
 
 void ggml_metal_device_rsets_rm(ggml_metal_device_t dev, ggml_metal_rset_t rset) {
-    if (rset == nil) {
+    if (rset == nil || dev->rsets == NULL) {
         return;
     }
-
-    GGML_ASSERT(dev->rsets);
 
     [dev->rsets->lock lock];
 
     [dev->rsets->data removeObject:rset];
 
     [dev->rsets->lock unlock];
+}
+
+void ggml_metal_device_rset_add_alloc(ggml_metal_device_t dev, void * alloc) {
+    if (!dev || !dev->mtl_rset || !alloc) {
+        return;
+    }
+
+    os_unfair_lock_lock(&dev->rset_lock);
+    [dev->mtl_rset addAllocation:(id<MTLAllocation>) alloc];
+    [dev->mtl_rset commit];
+    os_unfair_lock_unlock(&dev->rset_lock);
+}
+
+void ggml_metal_device_rset_rm_alloc(ggml_metal_device_t dev, void * alloc) {
+    if (!dev || !dev->mtl_rset || !alloc) {
+        return;
+    }
+
+    os_unfair_lock_lock(&dev->rset_lock);
+    [dev->mtl_rset removeAllocation:(id<MTLAllocation>) alloc];
+    [dev->mtl_rset commit];
+    os_unfair_lock_unlock(&dev->rset_lock);
 }
 
 void ggml_metal_device_rsets_keep_alive(ggml_metal_device_t dev) {
@@ -1464,70 +2565,106 @@ void ggml_metal_device_rsets_keep_alive(ggml_metal_device_t dev) {
     atomic_store_explicit(&dev->rsets->d_loop, dev->rsets->loops_per_s*dev->rsets->keep_alive_s, memory_order_relaxed);
 }
 
-struct ggml_metal_event {
-    void * obj; // id<MTLSharedEvent>
+void ggml_metal_event_encode_signal(ggml_metal_event_t ev, ggml_metal_cmd_buf_t cmd_buf) {
+    pthread_mutex_lock(&ev->lock);
+    const uint64_t target = ++ev->signaled_value;
+    ev->dev = cmd_buf->dev;
+    pthread_mutex_unlock(&ev->lock);
 
-    atomic_int value;
-};
+    @autoreleasepool {
+        id<MTL4ComputeCommandEncoder> encoder = [cmd_buf->obj computeCommandEncoder];
 
-void ggml_metal_event_encode_signal(ggml_metal_event_t ev, ggml_metal_cmd_buf_t cmd_buf_raw) {
-    id<MTLSharedEvent> event = (id<MTLSharedEvent>)ev->obj;
+        // producer barrier on the Metal 4 command queue
+        [encoder barrierAfterStages:GGML_METAL_ALL_STAGES
+                  beforeQueueStages:GGML_METAL_ALL_STAGES
+                  visibilityOptions:MTL4VisibilityOptionDevice];
 
-    id<MTLCommandBuffer> cmd_buf = (id<MTLCommandBuffer>) cmd_buf_raw;
+        [encoder endEncoding];
+    }
 
-    [cmd_buf encodeSignalEvent:event value:atomic_fetch_add_explicit(&ev->value, 1, memory_order_relaxed) + 1];
+    ggml_metal_cmd_buf_add_signal(cmd_buf, ev, target);
 }
 
-void ggml_metal_event_encode_wait(ggml_metal_event_t ev, ggml_metal_cmd_buf_t cmd_buf_raw) {
-    id<MTLSharedEvent> event = (id<MTLSharedEvent>)ev->obj;
+void ggml_metal_event_encode_wait(ggml_metal_event_t ev, ggml_metal_cmd_buf_t cmd_buf) {
+    pthread_mutex_lock(&ev->lock);
+    ggml_metal_device_t src_dev = ev->dev;
+    pthread_mutex_unlock(&ev->lock);
 
-    id<MTLCommandBuffer> cmd_buf = (id<MTLCommandBuffer>) cmd_buf_raw;
+    // cross-queue wait synchronizes on commit feedback before encoding the consumer barrier
+    if (src_dev != NULL && src_dev != cmd_buf->dev) {
+        ggml_metal_device_event_synchronize(src_dev, ev);
+    }
 
-    [cmd_buf encodeWaitForEvent:event value:atomic_load_explicit(&ev->value, memory_order_relaxed)];
+    @autoreleasepool {
+        id<MTL4ComputeCommandEncoder> encoder = [cmd_buf->obj computeCommandEncoder];
+
+        // consumer barrier on the Metal 4 command queue
+        [encoder barrierAfterQueueStages:GGML_METAL_ALL_STAGES
+                            beforeStages:GGML_METAL_ALL_STAGES
+                       visibilityOptions:MTL4VisibilityOptionDevice];
+
+        [encoder endEncoding];
+    }
 }
 
 ggml_metal_event_t ggml_metal_device_event_init(ggml_metal_device_t dev) {
-    id<MTLSharedEvent> event = [dev->mtl_device newSharedEvent];
-
     ggml_metal_event_t ev = calloc(1, sizeof(struct ggml_metal_event));
 
-    ev->obj = (__bridge void *)event;
-    ev->value = 0;
+    ev->dev             = dev;
+    ev->signaled_value  = 0;
+    ev->completed_value = 0;
+
+    pthread_mutex_init(&ev->lock, NULL);
+    pthread_cond_init(&ev->cond, NULL);
 
     return ev;
 }
 
 void ggml_metal_device_event_free(ggml_metal_device_t dev, ggml_metal_event_t ev) {
-    @autoreleasepool {
-        id<MTLSharedEvent> event = ev->obj;
-        [event release];
-
-        free(ev);
-
-        GGML_UNUSED(dev);
+    if (!ev) {
+        return;
     }
+
+    // wait for any in-flight commit feedback referencing this event
+    ggml_metal_device_event_synchronize(dev, ev);
+
+    pthread_cond_destroy(&ev->cond);
+    pthread_mutex_destroy(&ev->lock);
+
+    free(ev);
 }
 
 void ggml_metal_device_event_synchronize(ggml_metal_device_t dev, ggml_metal_event_t ev) {
-    id<MTLSharedEvent> event = ev->obj;
-    const bool res = [event waitUntilSignaledValue:atomic_load_explicit(&ev->value, memory_order_relaxed) timeoutMS:60000];
-    if (!res) {
-        GGML_ABORT("%s: failed to wait for event\n", __func__);
+    GGML_UNUSED(dev);
+
+    pthread_mutex_lock(&ev->lock);
+    const uint64_t target = ev->signaled_value;
+
+    if (ev->completed_value < target) {
+        struct timeval tv;
+        gettimeofday(&tv, NULL);
+
+        struct timespec ts;
+        ts.tv_sec  = tv.tv_sec + 60;
+        ts.tv_nsec = tv.tv_usec * 1000L;
+
+        while (ev->completed_value < target) {
+            const int rc = pthread_cond_timedwait(&ev->cond, &ev->lock, &ts);
+            if (rc == ETIMEDOUT) {
+                pthread_mutex_unlock(&ev->lock);
+                GGML_ABORT("%s: failed to wait for event\n", __func__);
+            }
+        }
     }
 
-    GGML_UNUSED(dev);
+    pthread_mutex_unlock(&ev->lock);
 }
 
 void ggml_metal_device_get_memory(ggml_metal_device_t dev, size_t * free, size_t * total) {
-    if (@available(macOS 10.12, iOS 16.0, *)) {
-        *total     = dev->mtl_device.recommendedMaxWorkingSetSize;
-        size_t cur = dev->mtl_device.currentAllocatedSize;
-        // it's possible to allocate more than `recommendedMaxWorkingSetSize`
-        *free      = *total > cur ? *total - cur : 0;
-    } else {
-        *free = 0;
-        *total = 0;
-    }
+    *total     = dev->mtl_device.recommendedMaxWorkingSetSize;
+    size_t cur = dev->mtl_device.currentAllocatedSize;
+    // it's possible to allocate more than `recommendedMaxWorkingSetSize`
+    *free      = *total > cur ? *total - cur : 0;
 }
 
 static bool ggml_metal_supports_mul_mat_src1_prec(const struct ggml_tensor * op, bool has_bfloat) {
@@ -2127,9 +3264,11 @@ const struct ggml_metal_device_props * ggml_metal_device_get_props(ggml_metal_de
     return &dev->props;
 }
 
+#if !GGML_METAL_EMBED_LIBRARY
 static void ggml_metal_device_disable_tensor(ggml_metal_device_t dev) {
     dev->props.has_tensor = false;
 }
+#endif
 
 struct ggml_metal_fusion_info * ggml_metal_device_get_fusion_info(ggml_metal_device_t dev) {
     return dev->finfo;
@@ -2147,6 +3286,7 @@ struct ggml_metal_buffer_wrapper {
     size_t   size;
 
     id<MTLBuffer> metal;
+    uint64_t      gpu_addr;
 };
 
 struct ggml_metal_buffer {
@@ -2163,9 +3303,7 @@ struct ggml_metal_buffer {
 
     bool use_residency_sets;
 
-    // optional MTLResidencySet
-    // note: cannot use explicitly "id<MTLResidencySet>" here because it is not available on certain OSes
-    id rset;
+    id<MTLResidencySet> rset;
 
     // pointers to global device
     ggml_metal_device_t dev;
@@ -2173,81 +3311,51 @@ struct ggml_metal_buffer {
 
 static void ggml_metal_log_allocated_size(id<MTLDevice> device, size_t size_aligned) {
 #ifndef GGML_METAL_NDEBUG
-#if TARGET_OS_OSX || (TARGET_OS_IOS && __clang_major__ >= 15)
-    if (@available(macOS 10.12, iOS 16.0, *)) {
-        GGML_LOG_DEBUG("%s: allocated buffer, size = %8.2f MiB, (%8.2f / %8.2f)\n",
-                __func__,
-                size_aligned / 1024.0 / 1024.0,
-                device.currentAllocatedSize / 1024.0 / 1024.0,
-                device.recommendedMaxWorkingSetSize / 1024.0 / 1024.0);
+    GGML_LOG_DEBUG("%s: allocated buffer, size = %8.2f MiB, (%8.2f / %8.2f)\n",
+            __func__,
+            size_aligned / 1024.0 / 1024.0,
+            device.currentAllocatedSize / 1024.0 / 1024.0,
+            device.recommendedMaxWorkingSetSize / 1024.0 / 1024.0);
 
-        if (device.currentAllocatedSize > device.recommendedMaxWorkingSetSize) {
-            GGML_LOG_WARN("%s: warning: current allocated size is greater than the recommended max working set size\n", __func__);
-        }
-    } else {
-        GGML_LOG_INFO("%s: allocated buffer, size = %8.2f MiB, (%8.2f)\n",
-                __func__,
-                size_aligned / 1024.0 / 1024.0,
-                device.currentAllocatedSize / 1024.0 / 1024.0);
+    if (device.currentAllocatedSize > device.recommendedMaxWorkingSetSize) {
+        GGML_LOG_WARN("%s: warning: current allocated size is greater than the recommended max working set size\n", __func__);
     }
-#endif
 #endif
     GGML_UNUSED(device);
     GGML_UNUSED(size_aligned);
 }
 
-// rset init
+// register buffer allocations in the device's unified Metal 4 residency set
 static bool ggml_metal_buffer_rset_init(ggml_metal_buffer_t buf) {
     buf->rset = nil;
 
-    if (!buf->use_residency_sets) {
-        return true;
-    }
-
-#if defined(GGML_METAL_HAS_RESIDENCY_SETS)
-    if (@available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, *)) {
-        MTLResidencySetDescriptor * desc = [[MTLResidencySetDescriptor alloc] init];
-        desc.label = @"ggml_metal";
-        desc.initialCapacity = buf->n_buffers;
-
-        NSError * error;
-        buf->rset = [buf->dev->mtl_device newResidencySetWithDescriptor:desc error:&error];
-        if (error) {
-            GGML_LOG_ERROR("%s: error: %s\n", __func__, [[error description] UTF8String]);
-            [desc release];
-            return false;
-        }
-
-        [desc release];
-
+    if (buf->dev->mtl_rset) {
+        os_unfair_lock_lock(&buf->dev->rset_lock);
         for (int i = 0; i < buf->n_buffers; i++) {
-            [buf->rset addAllocation:buf->buffers[i].metal];
+            if (buf->buffers[i].metal) {
+                buf->buffers[i].gpu_addr = buf->buffers[i].metal.gpuAddress;
+                [buf->dev->mtl_rset addAllocation:buf->buffers[i].metal];
+            }
         }
-
-        [buf->rset commit];
-        [buf->rset requestResidency];
-
-        return true;
+        [buf->dev->mtl_rset commit];
+        os_unfair_lock_unlock(&buf->dev->rset_lock);
     }
-#endif
 
     return true;
 }
 
-// rset free
+// unregister buffer allocations from the device's unified Metal 4 residency set
 static void ggml_metal_buffer_rset_free(ggml_metal_buffer_t buf) {
-#if defined(GGML_METAL_HAS_RESIDENCY_SETS)
-    if (@available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, *)) {
-        if (buf->rset) {
-            [buf->rset endResidency];
-            [buf->rset removeAllAllocations];
-            [buf->rset commit];
-            [buf->rset release];
+    if (buf->dev->mtl_rset) {
+        os_unfair_lock_lock(&buf->dev->rset_lock);
+        for (int i = 0; i < buf->n_buffers; i++) {
+            if (buf->buffers[i].metal) {
+                [buf->dev->mtl_rset removeAllocation:buf->buffers[i].metal];
+            }
         }
+        [buf->dev->mtl_rset commit];
+        os_unfair_lock_unlock(&buf->dev->rset_lock);
     }
-#else
-    GGML_UNUSED(buf);
-#endif
 }
 
 static void * ggml_metal_host_malloc(size_t n) {
@@ -2431,11 +3539,11 @@ void ggml_metal_buffer_free(ggml_metal_buffer_t buf) {
     @autoreleasepool {
         ggml_metal_device_rsets_rm(buf->dev, buf->rset);
 
+        ggml_metal_buffer_rset_free(buf);
+
         for (int i = 0; i < buf->n_buffers; i++) {
             [buf->buffers[i].metal release];
         }
-
-        ggml_metal_buffer_rset_free(buf);
     }
 
     if (buf->is_shared && buf->owned) {
@@ -2460,24 +3568,15 @@ void ggml_metal_buffer_memset_tensor(ggml_metal_buffer_t buf, struct ggml_tensor
     }
 
     @autoreleasepool {
-        // dst
         struct ggml_metal_buffer_id bid_dst = ggml_metal_buffer_get_id(buf, tensor);
         bid_dst.offs += offset;
 
-        id<MTLCommandBuffer> cmd_buf = [buf->dev->mtl_queue commandBufferWithUnretainedReferences];
-
-        {
-            id<MTLBlitCommandEncoder> encoder = [cmd_buf blitCommandEncoder];
-
-            [encoder fillBuffer:bid_dst.metal
-                          range:NSMakeRange(bid_dst.offs, size)
-                          value:value];
-
-            [encoder endEncoding];
-        }
-
-        [cmd_buf commit];
-        [cmd_buf waitUntilCompleted];
+        ggml_metal_cmd_buf_t cmd_buf = ggml_metal_cmd_buf_init(buf->dev);
+        ggml_metal_cmd_buf_blit_fill(cmd_buf, bid_dst.metal, bid_dst.offs, size, value);
+        ggml_metal_cmd_buf_end(cmd_buf);
+        ggml_metal_cmd_buf_commit(buf->dev, cmd_buf, true);
+        ggml_metal_cmd_buf_wait(cmd_buf);
+        ggml_metal_cmd_buf_free(cmd_buf);
     }
 }
 
@@ -2488,51 +3587,26 @@ void ggml_metal_buffer_set_tensor(ggml_metal_buffer_t buf, struct ggml_tensor * 
     }
 
     @autoreleasepool {
-        // src
-        void * data_ptr = (void *)(uintptr_t) data; // "const cast" the src data
+        void * data_ptr = (void *)(uintptr_t) data;
         id<MTLBuffer> buf_src = [buf->dev->mtl_device newBufferWithBytesNoCopy:data_ptr
                                                                length:size
                                                               options:MTLResourceStorageModeShared
                                                           deallocator:nil];
 
         GGML_ASSERT(buf_src);
+        ggml_metal_device_rset_add_alloc(buf->dev, buf_src);
 
-        // dst
         struct ggml_metal_buffer_id bid_dst = ggml_metal_buffer_get_id(buf, tensor);
         bid_dst.offs += offset;
 
-        // note: for experimentation purposes, here we use a semaphore to wait for the copy to complete
-        //       this is alternative to waitUntilCompleted, which should be faster, but don't seem to make much difference
-        dispatch_semaphore_t completion_semaphore = dispatch_semaphore_create(0);
+        ggml_metal_cmd_buf_t cmd_buf = ggml_metal_cmd_buf_init(buf->dev);
+        ggml_metal_cmd_buf_blit_copy(cmd_buf, buf_src, 0, bid_dst.metal, bid_dst.offs, size);
+        ggml_metal_cmd_buf_end(cmd_buf);
+        ggml_metal_cmd_buf_commit(buf->dev, cmd_buf, true);
+        ggml_metal_cmd_buf_wait(cmd_buf);
+        ggml_metal_cmd_buf_free(cmd_buf);
 
-        id<MTLCommandBuffer> cmd_buf = [buf->dev->mtl_queue commandBufferWithUnretainedReferences];
-
-        {
-            id<MTLBlitCommandEncoder> encoder = [cmd_buf blitCommandEncoder];
-
-            [encoder copyFromBuffer:buf_src
-                       sourceOffset:0
-                           toBuffer:bid_dst.metal
-                  destinationOffset:bid_dst.offs
-                               size:size];
-
-            [encoder endEncoding];
-        }
-
-        [cmd_buf addCompletedHandler:^(id<MTLCommandBuffer> cb) {
-                             // TODO: can check for errors here
-            GGML_UNUSED(cb);
-
-            dispatch_semaphore_signal(completion_semaphore);
-        }];
-
-        [cmd_buf commit];
-
-        dispatch_semaphore_wait(completion_semaphore, DISPATCH_TIME_FOREVER);
-        dispatch_release(completion_semaphore);
-
-        //[cmd_buf waitUntilCompleted];
-
+        ggml_metal_device_rset_rm_alloc(buf->dev, buf_src);
         [buf_src release];
     }
 }
@@ -2544,35 +3618,25 @@ void ggml_metal_buffer_get_tensor(ggml_metal_buffer_t buf, const struct ggml_ten
     }
 
     @autoreleasepool {
-        // src
         struct ggml_metal_buffer_id bid_src = ggml_metal_buffer_get_id(buf, tensor);
         bid_src.offs += offset;
 
-        // dst
         id<MTLBuffer> buf_dst = [buf->dev->mtl_device newBufferWithBytesNoCopy:data
                                                                length:size
                                                               options:MTLResourceStorageModeShared
                                                           deallocator:nil];
 
         GGML_ASSERT(buf_dst);
+        ggml_metal_device_rset_add_alloc(buf->dev, buf_dst);
 
-        id<MTLCommandBuffer> cmd_buf = [buf->dev->mtl_queue commandBufferWithUnretainedReferences];
+        ggml_metal_cmd_buf_t cmd_buf = ggml_metal_cmd_buf_init(buf->dev);
+        ggml_metal_cmd_buf_blit_copy(cmd_buf, bid_src.metal, bid_src.offs, buf_dst, 0, size);
+        ggml_metal_cmd_buf_end(cmd_buf);
+        ggml_metal_cmd_buf_commit(buf->dev, cmd_buf, true);
+        ggml_metal_cmd_buf_wait(cmd_buf);
+        ggml_metal_cmd_buf_free(cmd_buf);
 
-        {
-            id<MTLBlitCommandEncoder> encoder = [cmd_buf blitCommandEncoder];
-
-            [encoder copyFromBuffer:bid_src.metal
-                       sourceOffset:bid_src.offs
-                           toBuffer:buf_dst
-                  destinationOffset:0
-                               size:size];
-
-            [encoder endEncoding];
-        }
-
-        [cmd_buf commit];
-        [cmd_buf waitUntilCompleted];
-
+        ggml_metal_device_rset_rm_alloc(buf->dev, buf_dst);
         [buf_dst release];
     }
 }
@@ -2629,11 +3693,16 @@ void ggml_metal_buffer_set_tensor_n(ggml_metal_buffer_t buf, struct ggml_tensor 
                                                           deallocator:nil];
 
         GGML_ASSERT(buf_src);
+        ggml_metal_device_rset_add_alloc(buf->dev, buf_src);
 
-        id<MTLCommandBuffer> cmd_buf = [buf->dev->mtl_queue commandBufferWithUnretainedReferences];
+        ggml_metal_cmd_buf_t cmd_buf = ggml_metal_cmd_buf_init(buf->dev);
 
         {
-            id<MTLBlitCommandEncoder> encoder = [cmd_buf blitCommandEncoder];
+            id<MTL4ComputeCommandEncoder> encoder = [cmd_buf->obj computeCommandEncoder];
+
+            [encoder barrierAfterQueueStages:GGML_METAL_ALL_STAGES
+                                beforeStages:MTLStageBlit
+                           visibilityOptions:MTL4VisibilityOptionDevice];
 
             for (size_t i = 0; i < n_tensors; i++) {
                 if (sizes[i] == 0) {
@@ -2647,17 +3716,24 @@ void ggml_metal_buffer_set_tensor_n(ggml_metal_buffer_t buf, struct ggml_tensor 
 
                 [encoder copyFromBuffer:buf_src
                            sourceOffset:(uintptr_t) data[i] - min_data
-                               toBuffer:bid_dst.metal
+                               toBuffer:(id<MTLBuffer>) bid_dst.metal
                       destinationOffset:bid_dst.offs
                                    size:sizes[i]];
             }
 
+            [encoder barrierAfterStages:MTLStageBlit
+                      beforeQueueStages:GGML_METAL_ALL_STAGES
+                      visibilityOptions:MTL4VisibilityOptionDevice];
+
             [encoder endEncoding];
         }
 
-        [cmd_buf commit];
-        [cmd_buf waitUntilCompleted];
+        ggml_metal_cmd_buf_end(cmd_buf);
+        ggml_metal_cmd_buf_commit(buf->dev, cmd_buf, true);
+        ggml_metal_cmd_buf_wait(cmd_buf);
+        ggml_metal_cmd_buf_free(cmd_buf);
 
+        ggml_metal_device_rset_rm_alloc(buf->dev, buf_src);
         [buf_src release];
     }
 }
@@ -2686,11 +3762,16 @@ void ggml_metal_buffer_get_tensor_n(ggml_metal_buffer_t buf, const struct ggml_t
                                                           deallocator:nil];
 
         GGML_ASSERT(buf_dst);
+        ggml_metal_device_rset_add_alloc(buf->dev, buf_dst);
 
-        id<MTLCommandBuffer> cmd_buf = [buf->dev->mtl_queue commandBufferWithUnretainedReferences];
+        ggml_metal_cmd_buf_t cmd_buf = ggml_metal_cmd_buf_init(buf->dev);
 
         {
-            id<MTLBlitCommandEncoder> encoder = [cmd_buf blitCommandEncoder];
+            id<MTL4ComputeCommandEncoder> encoder = [cmd_buf->obj computeCommandEncoder];
+
+            [encoder barrierAfterQueueStages:GGML_METAL_ALL_STAGES
+                                beforeStages:MTLStageBlit
+                           visibilityOptions:MTL4VisibilityOptionDevice];
 
             for (size_t i = 0; i < n_tensors; i++) {
                 if (sizes[i] == 0) {
@@ -2702,19 +3783,26 @@ void ggml_metal_buffer_get_tensor_n(ggml_metal_buffer_t buf, const struct ggml_t
                 struct ggml_metal_buffer_id bid_src = ggml_metal_buffer_get_id(tensor_buf, tensors[i]);
                 bid_src.offs += offsets[i];
 
-                [encoder copyFromBuffer:bid_src.metal
+                [encoder copyFromBuffer:(id<MTLBuffer>) bid_src.metal
                            sourceOffset:bid_src.offs
                                toBuffer:buf_dst
                       destinationOffset:(uintptr_t) data[i] - min_data
                                    size:sizes[i]];
             }
 
+            [encoder barrierAfterStages:MTLStageBlit
+                      beforeQueueStages:GGML_METAL_ALL_STAGES
+                      visibilityOptions:MTL4VisibilityOptionDevice];
+
             [encoder endEncoding];
         }
 
-        [cmd_buf commit];
-        [cmd_buf waitUntilCompleted];
+        ggml_metal_cmd_buf_end(cmd_buf);
+        ggml_metal_cmd_buf_commit(buf->dev, cmd_buf, true);
+        ggml_metal_cmd_buf_wait(cmd_buf);
+        ggml_metal_cmd_buf_free(cmd_buf);
 
+        ggml_metal_device_rset_rm_alloc(buf->dev, buf_dst);
         [buf_dst release];
     }
 }
@@ -2730,7 +3818,7 @@ bool ggml_metal_buffer_cpy_tensor(ggml_metal_buffer_t buf_dst, const struct ggml
         return true;
     }
 
-    // for private buffers, we need to use Metal blit commands
+    // for private buffers, use Metal 4 unified compute/blit encoder
     @autoreleasepool {
         struct ggml_metal_buffer_id bid_src = ggml_metal_buffer_get_id(buf_src, src);
         struct ggml_metal_buffer_id bid_dst = ggml_metal_buffer_get_id(buf_dst, dst);
@@ -2739,22 +3827,12 @@ bool ggml_metal_buffer_cpy_tensor(ggml_metal_buffer_t buf_dst, const struct ggml
             return false;
         }
 
-        id<MTLCommandBuffer> cmd_buf = [buf_dst->dev->mtl_queue commandBufferWithUnretainedReferences];
-
-        {
-            id<MTLBlitCommandEncoder> encoder = [cmd_buf blitCommandEncoder];
-
-            [encoder copyFromBuffer:bid_src.metal
-                       sourceOffset:bid_src.offs
-                           toBuffer:bid_dst.metal
-                  destinationOffset:bid_dst.offs
-                               size:size];
-
-            [encoder endEncoding];
-        }
-
-        [cmd_buf commit];
-        [cmd_buf waitUntilCompleted];
+        ggml_metal_cmd_buf_t cmd_buf = ggml_metal_cmd_buf_init(buf_dst->dev);
+        ggml_metal_cmd_buf_blit_copy(cmd_buf, bid_src.metal, bid_src.offs, bid_dst.metal, bid_dst.offs, size);
+        ggml_metal_cmd_buf_end(cmd_buf);
+        ggml_metal_cmd_buf_commit(buf_dst->dev, cmd_buf, true);
+        ggml_metal_cmd_buf_wait(cmd_buf);
+        ggml_metal_cmd_buf_free(cmd_buf);
     }
 
     return true;
@@ -2782,7 +3860,7 @@ bool ggml_metal_buffer_cpy_tensor_n(ggml_metal_buffer_t buf_dst, const struct gg
         return true;
     }
 
-    // for private buffers, we need to use Metal blit commands
+    // for private buffers, use Metal 4 unified compute/blit encoder
     @autoreleasepool {
         struct ggml_metal_buffer_id * bid_srcs = malloc(n_tensors * sizeof(struct ggml_metal_buffer_id));
         struct ggml_metal_buffer_id * bid_dsts = malloc(n_tensors * sizeof(struct ggml_metal_buffer_id));
@@ -2802,24 +3880,34 @@ bool ggml_metal_buffer_cpy_tensor_n(ggml_metal_buffer_t buf_dst, const struct gg
             }
         }
 
-        id<MTLCommandBuffer> cmd_buf = [buf_dst->dev->mtl_queue commandBufferWithUnretainedReferences];
+        ggml_metal_cmd_buf_t cmd_buf = ggml_metal_cmd_buf_init(buf_dst->dev);
 
         {
-            id<MTLBlitCommandEncoder> encoder = [cmd_buf blitCommandEncoder];
+            id<MTL4ComputeCommandEncoder> encoder = [cmd_buf->obj computeCommandEncoder];
+
+            [encoder barrierAfterQueueStages:GGML_METAL_ALL_STAGES
+                                beforeStages:MTLStageBlit
+                           visibilityOptions:MTL4VisibilityOptionDevice];
 
             for (size_t i = 0; i < n_tensors; ++i) {
-                [encoder copyFromBuffer:bid_srcs[i].metal
+                [encoder copyFromBuffer:(id<MTLBuffer>) bid_srcs[i].metal
                            sourceOffset:bid_srcs[i].offs
-                               toBuffer:bid_dsts[i].metal
+                               toBuffer:(id<MTLBuffer>) bid_dsts[i].metal
                       destinationOffset:bid_dsts[i].offs
                                    size:ggml_nbytes(srcs[i])];
             }
 
+            [encoder barrierAfterStages:MTLStageBlit
+                      beforeQueueStages:GGML_METAL_ALL_STAGES
+                      visibilityOptions:MTL4VisibilityOptionDevice];
+
             [encoder endEncoding];
         }
 
-        [cmd_buf commit];
-        [cmd_buf waitUntilCompleted];
+        ggml_metal_cmd_buf_end(cmd_buf);
+        ggml_metal_cmd_buf_commit(buf_dst->dev, cmd_buf, true);
+        ggml_metal_cmd_buf_wait(cmd_buf);
+        ggml_metal_cmd_buf_free(cmd_buf);
 
         free(bid_srcs);
         free(bid_dsts);
@@ -2835,25 +3923,17 @@ void ggml_metal_buffer_clear(ggml_metal_buffer_t buf, uint8_t value) {
     }
 
     @autoreleasepool {
-        id<MTLCommandBuffer> cmd_buf = [buf->dev->mtl_queue commandBufferWithUnretainedReferences];
-
-        {
-            id<MTLBlitCommandEncoder> encoder = [cmd_buf blitCommandEncoder];
-
-            [encoder fillBuffer:buf->buffers[0].metal
-                          range:NSMakeRange(0, buf->buffers[0].size)
-                          value:value];
-
-            [encoder endEncoding];
-        }
-
-        [cmd_buf commit];
-        [cmd_buf waitUntilCompleted];
+        ggml_metal_cmd_buf_t cmd_buf = ggml_metal_cmd_buf_init(buf->dev);
+        ggml_metal_cmd_buf_blit_fill(cmd_buf, buf->buffers[0].metal, 0, buf->buffers[0].size, value);
+        ggml_metal_cmd_buf_end(cmd_buf);
+        ggml_metal_cmd_buf_commit(buf->dev, cmd_buf, true);
+        ggml_metal_cmd_buf_wait(cmd_buf);
+        ggml_metal_cmd_buf_free(cmd_buf);
     }
 }
 
 struct ggml_metal_buffer_id ggml_metal_buffer_get_id(ggml_metal_buffer_t buf, const struct ggml_tensor * t) {
-    struct ggml_metal_buffer_id res = { nil, 0 };
+    struct ggml_metal_buffer_id res = { nil, 0, 0 };
 
     const int64_t tsize = ggml_nbytes(t);
 
@@ -2861,12 +3941,10 @@ struct ggml_metal_buffer_id ggml_metal_buffer_get_id(ggml_metal_buffer_t buf, co
     for (int i = 0; i < buf->n_buffers; ++i) {
         const int64_t ioffs = (int64_t) t->data - (int64_t) buf->buffers[i].data;
 
-        //GGML_LOG_INFO("ioffs = %10ld, tsize = %10ld, sum = %10ld, buf->buffers[%d].size = %10ld\n", ioffs, tsize, ioffs + tsize, i, buf->buffers[i].size);
         if (ioffs >= 0 && ioffs + tsize <= (int64_t) buf->buffers[i].size) {
-            res.metal = buf->buffers[i].metal;
-            res.offs  = (size_t) ioffs;
-
-            //GGML_LOG_INFO("%s: tensor '%16s', offs = %8ld\n", __func__, t->name, *offs);
+            res.metal    = buf->buffers[i].metal;
+            res.offs     = (size_t) ioffs;
+            res.gpu_addr = buf->buffers[i].gpu_addr;
 
             return res;
         }

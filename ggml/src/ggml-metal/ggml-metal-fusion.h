@@ -41,8 +41,17 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_GDN_CACHE,    // GATED_DELTA_NET + CPY (write snapshots into the recurrent cache)
     GGML_METAL_FUSION_TOPK_MOE,     // SOFT_MAX + ARGSORT + GET_ROWS + norm/scale (MoE routing)
     GGML_METAL_FUSION_MOE_REDUCE,   // MUL + expert VIEWs + ADD chain (MoE output reduction)
-    GGML_METAL_FUSION_SSM_CONV_SILU, // SSM_CONV + UNARY (silu)
-    GGML_METAL_FUSION_MUL_MAT_ADD,  // MUL_MAT + ADD (residual added in the few-row MMA store)
+    GGML_METAL_FUSION_SSM_CONV_SILU,           // SSM_CONV + UNARY (silu)
+    GGML_METAL_FUSION_MUL_MAT_ADD,             // MUL_MAT + ADD (residual added in the few-row MMA store)
+    GGML_METAL_FUSION_NORM_MUL_SIGMOID_MUL,    // RMS_NORM + MUL + UNARY (sigmoid) + MUL
+    GGML_METAL_FUSION_DSV4_HC_POST_SIG_SCALE,  // UNARY (sigmoid) + SCALE + DSV4_HC_POST (nocomb)
+    GGML_METAL_FUSION_GDN_GATE,                // ADD + UNARY (softplus) + MUL
+    GGML_METAL_FUSION_SIGMOID_MUL,             // UNARY (sigmoid) + MUL
+    GGML_METAL_FUSION_SIGMOID_MUL_ADD,         // UNARY (sigmoid) + MUL + ADD
+    GGML_METAL_FUSION_MUL_MAT_SCALE,           // MUL_MAT + SCALE (folded into mul_mv)
+    GGML_METAL_FUSION_SILU_MUL_MAT,            // UNARY (silu) + MUL_MAT (folded into mul_mv)
+    GGML_METAL_FUSION_MUL_MAT_SWIGLU,          // MUL_MAT(gate) + MUL_MAT(up) + GLU(swiglu)
+    GGML_METAL_FUSION_MUL_MAT_ID_SWIGLU,       // MUL_MAT_ID(gate) + MUL_MAT_ID(up) + GLU(swiglu)
 } ggml_metal_fusion_id;
 
 struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp

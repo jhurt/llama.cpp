@@ -17,11 +17,11 @@
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
 
-// max number of MTLCommandBuffer used to submit a graph for processing
+// max number of MTL4CommandBuffer used to submit a graph for processing
 #define GGML_METAL_MAX_COMMAND_BUFFERS 8
 
 struct ggml_metal_command_buffer {
-    id<MTLCommandBuffer> obj;
+    ggml_metal_cmd_buf_t obj;
 };
 
 struct ggml_metal {
@@ -65,15 +65,16 @@ struct ggml_metal {
     // n_cb command buffers + 1 used by the main thread
     struct ggml_metal_command_buffer cmd_bufs[GGML_METAL_MAX_COMMAND_BUFFERS + 1];
 
-    // extra command buffers for things like getting, setting and copying tensors
-    NSMutableArray * cmd_bufs_ext;
+    // extra command buffers for chunked compute, copies, and barrier events
+    ggml_metal_cmd_buf_t * cmd_bufs_ext;
+    size_t                 cmd_bufs_ext_count;
+    size_t                 cmd_bufs_ext_cap;
 
     // buffers to release after async Metal operations complete
-    // if Metal released them, it would do so on a Metal-internal thread without an autorelease pool, which could cause leaks
-    NSMutableArray * buf_refs;
+    NSMutableArray<id<MTLBuffer>> * buf_refs;
 
-    // the last command buffer queued into the Metal queue with operations relevant to the current Metal backend
-    id<MTLCommandBuffer> cmd_buf_last;
+    // the last command buffer queued into the Metal 4 queue
+    ggml_metal_cmd_buf_t cmd_buf_last;
 
     // abort ggml_metal_graph_compute if callback returns true
     ggml_abort_callback abort_callback;
@@ -84,11 +85,19 @@ struct ggml_metal {
     bool has_error;
 };
 
+static void ggml_metal_ctx_add_cmd_buf_ext(ggml_metal_t ctx, ggml_metal_cmd_buf_t cmd_buf) {
+    if (ctx->cmd_bufs_ext_count == ctx->cmd_bufs_ext_cap) {
+        ctx->cmd_bufs_ext_cap = ctx->cmd_bufs_ext_cap ? ctx->cmd_bufs_ext_cap * 2 : 16;
+        ctx->cmd_bufs_ext = realloc(ctx->cmd_bufs_ext, ctx->cmd_bufs_ext_cap * sizeof(ggml_metal_cmd_buf_t));
+    }
+    ctx->cmd_bufs_ext[ctx->cmd_bufs_ext_count++] = cmd_buf;
+}
+
 ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
     GGML_LOG_INFO("%s: allocating\n", __func__);
 
     @autoreleasepool {
-#if TARGET_OS_OSX && !GGML_METAL_NDEBUG
+#if !GGML_METAL_NDEBUG
         // Show all the Metal device instances in the system
         NSArray * devices = MTLCopyAllDevices();
         for (id<MTLDevice> device in devices) {
@@ -104,12 +113,9 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
 
         GGML_LOG_INFO("%s: picking default device: %s\n", __func__, [[device name] UTF8String]);
 
-        // TODO: would it be better to have one queue for the backend and one queue for the device?
-        //       the graph encoders and async ops would use the backend queue while the sync ops would use the device queue?
-        //res->queue = [device newCommandQueue]; [TAG_QUEUE_PER_BACKEND]
-        id<MTLCommandQueue> queue = ggml_metal_device_get_queue(dev);
+        id<MTL4CommandQueue> queue = ggml_metal_device_get_queue(dev);
         if (queue == nil) {
-            GGML_LOG_ERROR("%s: error: failed to create command queue\n", __func__);
+            GGML_LOG_ERROR("%s: error: failed to create MTL4CommandQueue\n", __func__);
             free(res);
             return NULL;
         }
@@ -177,14 +183,16 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
 
         res->gf = nil;
         res->encode_async = nil;
-        for (int i = 0; i < GGML_METAL_MAX_COMMAND_BUFFERS; ++i) {
-            res->cmd_bufs[i].obj = nil;
+        for (int i = 0; i <= GGML_METAL_MAX_COMMAND_BUFFERS; ++i) {
+            res->cmd_bufs[i].obj = NULL;
         }
 
-        res->cmd_bufs_ext = [[NSMutableArray alloc] init];
-        res->buf_refs     = [[NSMutableArray alloc] init];
+        res->cmd_bufs_ext       = NULL;
+        res->cmd_bufs_ext_count = 0;
+        res->cmd_bufs_ext_cap   = 0;
 
-        res->cmd_buf_last = nil;
+        res->buf_refs     = [[NSMutableArray alloc] init];
+        res->cmd_buf_last = NULL;
 
         res->pipelines_ext = ggml_metal_pipelines_init();
 
@@ -195,22 +203,34 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
 void ggml_metal_free(ggml_metal_t ctx) {
     GGML_LOG_INFO("%s: deallocating\n", __func__);
 
-    for (int i = 0; i < GGML_METAL_MAX_COMMAND_BUFFERS; ++i) {
+    // wait for the tail command buffer first so intermediate fast-committed buffers complete before recycling
+    if (ctx->cmd_buf_last) {
+        ggml_metal_cmd_buf_wait(ctx->cmd_buf_last);
+        ctx->cmd_buf_last = NULL;
+    }
+
+    for (int i = 0; i <= GGML_METAL_MAX_COMMAND_BUFFERS; ++i) {
         if (ctx->cmd_bufs[i].obj) {
-            [ctx->cmd_bufs[i].obj release];
+            ggml_metal_cmd_buf_free(ctx->cmd_bufs[i].obj);
+            ctx->cmd_bufs[i].obj = NULL;
         }
     }
 
-    for (int i = 0; i < (int) ctx->cmd_bufs_ext.count; ++i) {
+    for (size_t i = 0; i < ctx->cmd_bufs_ext_count; ++i) {
         if (ctx->cmd_bufs_ext[i]) {
-            [ctx->cmd_bufs_ext[i] release];
+            ggml_metal_cmd_buf_free(ctx->cmd_bufs_ext[i]);
         }
     }
 
-    [ctx->cmd_bufs_ext removeAllObjects];
-    [ctx->cmd_bufs_ext release];
+    free(ctx->cmd_bufs_ext);
+    ctx->cmd_bufs_ext       = NULL;
+    ctx->cmd_bufs_ext_count = 0;
+    ctx->cmd_bufs_ext_cap   = 0;
 
     @autoreleasepool {
+        for (id<MTLBuffer> buf in ctx->buf_refs) {
+            ggml_metal_device_rset_rm_alloc(ctx->dev, buf);
+        }
         [ctx->buf_refs removeAllObjects];
         [ctx->buf_refs release];
     }
@@ -237,8 +257,6 @@ void ggml_metal_free(ggml_metal_t ctx) {
 
     Block_release(ctx->encode_async);
 
-    //[ctx->queue release]; // [TAG_QUEUE_PER_BACKEND]
-
     dispatch_release(ctx->d_queue);
 
     ggml_metal_device_event_free(ctx->dev, ctx->ev_cpy);
@@ -252,70 +270,64 @@ const char * ggml_metal_get_name(ggml_metal_t ctx) {
 }
 
 void ggml_metal_synchronize(ggml_metal_t ctx) {
-    // wait for any backend operations to finish
+    // wait for the last queued command buffer
     if (ctx->cmd_buf_last) {
-        [ctx->cmd_buf_last waitUntilCompleted];
-        ctx->cmd_buf_last = nil;
+        if (!ggml_metal_cmd_buf_wait(ctx->cmd_buf_last)) {
+            ctx->has_error = true;
+        }
+        ctx->cmd_buf_last = NULL;
     }
 
-    // check status of all command buffers
+    // wait and check status of all graph command buffers
     {
         const int n_cb = ctx->n_cb;
 
         for (int cb_idx = 0; cb_idx <= n_cb; ++cb_idx) {
-            id<MTLCommandBuffer> cmd_buf = ctx->cmd_bufs[cb_idx].obj;
+            ggml_metal_cmd_buf_t cmd_buf = ctx->cmd_bufs[cb_idx].obj;
             if (!cmd_buf) {
                 continue;
             }
 
-            MTLCommandBufferStatus status = [cmd_buf status];
-            if (status != MTLCommandBufferStatusCompleted) {
-                GGML_LOG_ERROR("%s: error: command buffer %d failed with status %d\n", __func__, cb_idx, (int) status);
-                if (status == MTLCommandBufferStatusError) {
-                    GGML_LOG_ERROR("error: %s\n", [[cmd_buf error].localizedDescription UTF8String]);
-                }
+            if (!ggml_metal_cmd_buf_wait(cmd_buf)) {
+                GGML_LOG_ERROR("%s: error: command buffer %d failed\n", __func__, cb_idx);
                 ctx->has_error = true;
-                return;
             }
+
+            ggml_metal_cmd_buf_free(cmd_buf);
+            ctx->cmd_bufs[cb_idx].obj = NULL;
         }
     }
 
-    // release any completed extra command buffers
-    if (ctx->cmd_bufs_ext.count > 0) {
-        for (size_t i = 0; i < ctx->cmd_bufs_ext.count; ++i) {
-            id<MTLCommandBuffer> cmd_buf = ctx->cmd_bufs_ext[i];
-
-            MTLCommandBufferStatus status = [cmd_buf status];
-            if (status != MTLCommandBufferStatusCompleted) {
-                GGML_LOG_ERROR("%s: error: command buffer %d failed with status %d\n", __func__, (int) i, (int) status);
-                if (status == MTLCommandBufferStatusError) {
-                    GGML_LOG_ERROR("error: %s\n", [[cmd_buf error].localizedDescription UTF8String]);
-                }
-
-                // release this and all remaining command buffers before returning
-                for (size_t j = i; j < ctx->cmd_bufs_ext.count; ++j) {
-                    [ctx->cmd_bufs_ext[j] release];
-                }
-                [ctx->cmd_bufs_ext removeAllObjects];
-
-                ctx->has_error = true;
-                return;
+    // wait, check, and release any extra command buffers
+    if (ctx->cmd_bufs_ext_count > 0) {
+        for (size_t i = 0; i < ctx->cmd_bufs_ext_count; ++i) {
+            ggml_metal_cmd_buf_t cmd_buf = ctx->cmd_bufs_ext[i];
+            if (!cmd_buf) {
+                continue;
             }
 
-            [cmd_buf release];
+            if (!ggml_metal_cmd_buf_wait(cmd_buf)) {
+                GGML_LOG_ERROR("%s: error: extra command buffer %zu failed\n", __func__, i);
+                ctx->has_error = true;
+            }
+
+            ggml_metal_cmd_buf_free(cmd_buf);
         }
 
-        [ctx->cmd_bufs_ext removeAllObjects];
+        ctx->cmd_bufs_ext_count = 0;
     }
 
     @autoreleasepool {
+        for (id<MTLBuffer> buf in ctx->buf_refs) {
+            ggml_metal_device_rset_rm_alloc(ctx->dev, buf);
+        }
         [ctx->buf_refs removeAllObjects];
     }
 }
 
 static struct ggml_metal_buffer_id ggml_metal_get_buffer_id(const struct ggml_tensor * t) {
     if (!t) {
-        return (struct ggml_metal_buffer_id) { nil, 0 };
+        return (struct ggml_metal_buffer_id) { nil, 0, 0 };
     }
 
     ggml_backend_buffer_t buffer = t->view_src ? t->view_src->buffer : t->buffer;
@@ -325,13 +337,13 @@ static struct ggml_metal_buffer_id ggml_metal_get_buffer_id(const struct ggml_te
 
 void ggml_metal_set_tensor_async(ggml_metal_t ctx, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     @autoreleasepool {
-        // wrap the source data into a Metal buffer
         id<MTLDevice> device = ggml_metal_device_get_obj(ctx->dev);
         id<MTLBuffer> buf_src = [device newBufferWithBytes:data
                                                     length:size
                                                    options:MTLResourceStorageModeShared];
 
         GGML_ASSERT(buf_src);
+        ggml_metal_device_rset_add_alloc(ctx->dev, buf_src);
 
         struct ggml_metal_buffer_id bid_dst = ggml_metal_get_buffer_id(tensor);
         if (bid_dst.metal == nil) {
@@ -340,32 +352,16 @@ void ggml_metal_set_tensor_async(ggml_metal_t ctx, struct ggml_tensor * tensor, 
 
         bid_dst.offs += offset;
 
-        // queue the copy operation into the queue of the Metal context
-        // this will be queued at the end, after any currently ongoing GPU operations
-        id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
-        id<MTLCommandBuffer> cmd_buf = [queue commandBuffer];
-        id<MTLBlitCommandEncoder> encoder = [cmd_buf blitCommandEncoder];
-
-        [encoder copyFromBuffer:buf_src
-                   sourceOffset:0
-                       toBuffer:bid_dst.metal
-              destinationOffset:bid_dst.offs
-                           size:size];
-
-        [encoder endEncoding];
-        [cmd_buf commit];
+        ggml_metal_cmd_buf_t cmd_buf = ggml_metal_cmd_buf_init(ctx->dev);
+        ggml_metal_cmd_buf_blit_copy(cmd_buf, buf_src, 0, bid_dst.metal, bid_dst.offs, size);
+        ggml_metal_cmd_buf_end(cmd_buf);
+        ggml_metal_cmd_buf_commit(ctx->dev, cmd_buf, true);
 
         [ctx->buf_refs addObject:buf_src];
         [buf_src release];
 
-        // do not wait here for completion
-        //[cmd_buf waitUntilCompleted];
-
-        // instead, remember a reference to the command buffer and wait for it later if needed
-        [ctx->cmd_bufs_ext addObject:cmd_buf];
+        ggml_metal_ctx_add_cmd_buf_ext(ctx, cmd_buf);
         ctx->cmd_buf_last = cmd_buf;
-
-        [cmd_buf retain];
     }
 }
 
@@ -378,6 +374,7 @@ void ggml_metal_get_tensor_async(ggml_metal_t ctx, const struct ggml_tensor * te
                                                      deallocator:nil];
 
         GGML_ASSERT(buf_dst);
+        ggml_metal_device_rset_add_alloc(ctx->dev, buf_dst);
 
         struct ggml_metal_buffer_id bid_src = ggml_metal_get_buffer_id(tensor);
         if (bid_src.metal == nil) {
@@ -386,32 +383,16 @@ void ggml_metal_get_tensor_async(ggml_metal_t ctx, const struct ggml_tensor * te
 
         bid_src.offs += offset;
 
-        // queue the copy operation into the queue of the Metal context
-        // this will be queued at the end, after any currently ongoing GPU operations
-        id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
-        id<MTLCommandBuffer> cmd_buf = [queue commandBuffer];
-        id<MTLBlitCommandEncoder> encoder = [cmd_buf blitCommandEncoder];
-
-        [encoder copyFromBuffer:bid_src.metal
-                   sourceOffset:bid_src.offs
-                       toBuffer:buf_dst
-              destinationOffset:0
-                           size:size];
-
-        [encoder endEncoding];
-        [cmd_buf commit];
+        ggml_metal_cmd_buf_t cmd_buf = ggml_metal_cmd_buf_init(ctx->dev);
+        ggml_metal_cmd_buf_blit_copy(cmd_buf, bid_src.metal, bid_src.offs, buf_dst, 0, size);
+        ggml_metal_cmd_buf_end(cmd_buf);
+        ggml_metal_cmd_buf_commit(ctx->dev, cmd_buf, true);
 
         [ctx->buf_refs addObject:buf_dst];
         [buf_dst release];
 
-        // do not wait here for completion
-        //[cmd_buf waitUntilCompleted];
-
-        // instead, remember a reference to the command buffer and wait for it later if needed
-        [ctx->cmd_bufs_ext addObject:cmd_buf];
+        ggml_metal_ctx_add_cmd_buf_ext(ctx, cmd_buf);
         ctx->cmd_buf_last = cmd_buf;
-
-        [cmd_buf retain];
     }
 }
 
@@ -424,46 +405,27 @@ bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, con
             return false;
         }
 
-        id<MTLCommandQueue> dst_queue = ggml_metal_device_get_queue(ctx_dst->dev);
-        id<MTLCommandBuffer> sync_cmd_buf = [dst_queue commandBuffer];
-
+        // signal producer barrier on destination queue
+        ggml_metal_cmd_buf_t sync_cmd_buf = ggml_metal_cmd_buf_init(ctx_dst->dev);
         ggml_metal_event_encode_signal(ctx_dst->ev_sync, sync_cmd_buf);
+        ggml_metal_cmd_buf_end(sync_cmd_buf);
+        ggml_metal_cmd_buf_commit(ctx_dst->dev, sync_cmd_buf, true);
 
-        [sync_cmd_buf commit];
-
-        [ctx_dst->cmd_bufs_ext addObject:sync_cmd_buf];
+        ggml_metal_ctx_add_cmd_buf_ext(ctx_dst, sync_cmd_buf);
         ctx_dst->cmd_buf_last = sync_cmd_buf;
 
-        [sync_cmd_buf retain];
-
-        // queue the copy operation into the Metal context
-        // this will be queued at the end, after any currently ongoing GPU operations
-        id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx_src->dev);
-        id<MTLCommandBuffer> cmd_buf = [queue commandBuffer];
+        // wait for consumer barrier on source queue, perform blit copy, signal producer barrier
+        ggml_metal_cmd_buf_t cmd_buf = ggml_metal_cmd_buf_init(ctx_src->dev);
         ggml_metal_event_encode_wait(ctx_dst->ev_sync, cmd_buf);
-        id<MTLBlitCommandEncoder> encoder = [cmd_buf blitCommandEncoder];
-
-        [encoder copyFromBuffer:bid_src.metal
-                   sourceOffset:bid_src.offs
-                       toBuffer:bid_dst.metal
-              destinationOffset:bid_dst.offs
-                           size:ggml_nbytes(src)];
-
-        [encoder endEncoding];
+        ggml_metal_cmd_buf_blit_copy(cmd_buf, bid_src.metal, bid_src.offs, bid_dst.metal, bid_dst.offs, ggml_nbytes(src));
 
         ggml_metal_event_t ev_cpy = ggml_metal_get_ev_cpy(ctx_src);
         ggml_metal_event_encode_signal(ev_cpy, cmd_buf);
+        ggml_metal_cmd_buf_end(cmd_buf);
+        ggml_metal_cmd_buf_commit(ctx_src->dev, cmd_buf, true);
 
-        [cmd_buf commit];
-
-        // do not wait here for completion
-        //[cmd_buf waitUntilCompleted];
-
-        // instead, remember a reference to the command buffer and wait for it later if needed
-        [ctx_src->cmd_bufs_ext addObject:cmd_buf];
+        ggml_metal_ctx_add_cmd_buf_ext(ctx_src, cmd_buf);
         ctx_src->cmd_buf_last = cmd_buf;
-
-        [cmd_buf retain];
 
         ggml_metal_event_wait(ctx_dst, ev_cpy);
 
@@ -490,19 +452,9 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
     // keep the memory wired
     ggml_metal_device_rsets_keep_alive(ctx->dev);
 
-    // submit the ggml compute graph to the GPU by creating command buffers and encoding the ops in them
-    // the first n_main nodes are encoded and submitted for processing directly by the calling thread
-    // while these nodes are processing, we start n_cb threads to enqueue the rest of the nodes
-    // each thread creates it's own command buffer and enqueues the ops in parallel
-    //
-    // tests on M1 Pro and M2 Ultra using LLaMA models, show that optimal values for n_cb are 1 or 2
-
     @autoreleasepool {
         ctx->gf = gf;
 
-        // the main thread encodes [0, cb_start[0]) and the extra command buffer i encodes [cb_start[i], cb_start[i + 1])
-        // a fusion cannot span two command buffers, so each boundary moves to the end of the fusable group it falls
-        // into and the encoders fuse the same nodes as with a single command buffer
         {
             const int n_rest   = gf->n_nodes - MIN(n_main, gf->n_nodes);
             const int n_per_cb = n_cb > 0 ? (n_rest + n_cb - 1) / n_cb : 0;
@@ -526,8 +478,8 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
         if (use_capture) {
             // make sure all previous computations have finished before starting the capture
             if (ctx->cmd_buf_last) {
-                [ctx->cmd_buf_last waitUntilCompleted];
-                ctx->cmd_buf_last = nil;
+                ggml_metal_cmd_buf_wait(ctx->cmd_buf_last);
+                ctx->cmd_buf_last = NULL;
             }
 
             if (!ctx->capture_started) {
@@ -535,9 +487,8 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
 
                 GGML_LOG_WARN("%s: capturing graph in %s\n", __func__, [path UTF8String]);
 
-                // create capture scope
-                id<MTLDevice> device = ggml_metal_device_get_obj(ctx->dev);
-                ctx->capture_scope = [[MTLCaptureManager sharedCaptureManager] newCaptureScopeWithDevice:device];
+                id<MTL4CommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
+                ctx->capture_scope = [[MTLCaptureManager sharedCaptureManager] newCaptureScopeWithMTL4CommandQueue:queue];
 
                 MTLCaptureDescriptor * descriptor = [MTLCaptureDescriptor new];
                 descriptor.captureObject = ctx->capture_scope;
@@ -560,26 +511,19 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
             }
         }
 
-        // short-hand
-        id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
-
-        // with one command buffer thread (the default), encode the graph in chunks and commit each chunk as soon as it
-        // is encoded, so the GPU runs a chunk while the next one is encoded. the path below lets the GPU wait while the
-        // last 90% of the nodes are encoded. the abort callback and the capture keep the path below
+        // chunked single-thread submission (default)
         if (n_cb == 1 && ctx->abort_callback == NULL && !use_capture) {
-            const int n_nodes_chunk = 256;
+            const char * env_chunk = getenv("GGML_METAL_NODES_CHUNK");
+            const int n_nodes_chunk = env_chunk ? MAX(1, atoi(env_chunk)) : 256;
 
             for (int i0 = 0; i0 < gf->n_nodes; ) {
-                // a fusion cannot span two command buffers, so a chunk ends at the end of a fusable group
                 int i1 = i0;
                 while (i1 < MIN(i0 + n_nodes_chunk, gf->n_nodes)) {
                     i1 += ggml_metal_fusion_max(gf, i1);
                 }
                 i1 = MIN(i1, gf->n_nodes);
 
-                id<MTLCommandBuffer> cmd_buf = [queue commandBufferWithUnretainedReferences];
-                [cmd_buf retain];
-                [cmd_buf enqueue];
+                ggml_metal_cmd_buf_t cmd_buf = ggml_metal_cmd_buf_init(ctx->dev);
 
                 ggml_metal_op_t ctx_op = ggml_metal_op_init(ctx->dev, cmd_buf, gf, ctx->finfo, i0, i1,
                         ctx->use_concurrency, false, ctx->debug_graph);
@@ -595,11 +539,11 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
 
                 ggml_metal_op_free(ctx_op);
 
-                [cmd_buf commit];
+                ggml_metal_cmd_buf_end(cmd_buf);
+                const bool is_last = (i1 >= gf->n_nodes);
+                ggml_metal_cmd_buf_commit(ctx->dev, cmd_buf, is_last);
 
-                // checked and released by ggml_metal_synchronize
-                [ctx->cmd_bufs_ext addObject:cmd_buf];
-
+                ggml_metal_ctx_add_cmd_buf_ext(ctx, cmd_buf);
                 ctx->cmd_buf_last = cmd_buf;
 
                 i0 = i1;
@@ -608,114 +552,84 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
             return GGML_STATUS_SUCCESS;
         }
 
-        // the main thread commits the first few commands immediately
+        // the main thread encodes and commits the first chunk immediately
         // cmd_buf[n_cb]
         {
-            id<MTLCommandBuffer> cmd_buf = [queue commandBufferWithUnretainedReferences];
-            [cmd_buf retain];
-
             if (ctx->cmd_bufs[n_cb].obj) {
-                [ctx->cmd_bufs[n_cb].obj release];
+                ggml_metal_cmd_buf_free(ctx->cmd_bufs[n_cb].obj);
             }
+
+            ggml_metal_cmd_buf_t cmd_buf = ggml_metal_cmd_buf_init(ctx->dev);
             ctx->cmd_bufs[n_cb].obj = cmd_buf;
 
-            [cmd_buf enqueue];
-
             ctx->encode_async(n_cb);
+
+            ggml_metal_cmd_buf_commit(ctx->dev, cmd_buf, true);
+            ctx->cmd_buf_last = cmd_buf;
         }
 
-        // remember the command buffer for the next iteration
-        ctx->cmd_buf_last = ctx->cmd_bufs[n_cb].obj;
-
-        // prepare the rest of the command buffers asynchronously (optional)
+        // prepare the remaining command buffers in parallel, then commit in order on MTL4CommandQueue
         // cmd_buf[0.. n_cb)
         for (int cb_idx = 0; cb_idx < n_cb; ++cb_idx) {
-            id<MTLCommandBuffer> cmd_buf = [queue commandBufferWithUnretainedReferences];
-            [cmd_buf retain];
-
             if (ctx->cmd_bufs[cb_idx].obj) {
-                [ctx->cmd_bufs[cb_idx].obj release];
+                ggml_metal_cmd_buf_free(ctx->cmd_bufs[cb_idx].obj);
             }
-            ctx->cmd_bufs[cb_idx].obj = cmd_buf;
-
-            // always enqueue the first two command buffers
-            // enqueue all of the command buffers if we don't need to abort
-            if (cb_idx < 2 || ctx->abort_callback == NULL) {
-                [cmd_buf enqueue];
-
-                // update the pointer to the last queued command buffer
-                // this is needed to implement synchronize()
-                ctx->cmd_buf_last = cmd_buf;
-            }
+            ctx->cmd_bufs[cb_idx].obj = ggml_metal_cmd_buf_init(ctx->dev);
         }
 
-        dispatch_apply(n_cb, ctx->d_queue, ctx->encode_async);
+        if (n_cb > 0) {
+            dispatch_apply(n_cb, ctx->d_queue, ctx->encode_async);
 
-        // for debugging: block until graph is computed
-        //[ctx->cmd_buf_last waitUntilCompleted];
+            const int n_commit_now = ctx->abort_callback == NULL ? n_cb : MIN(2, n_cb);
+            ggml_metal_cmd_buf_t batch[GGML_METAL_MAX_COMMAND_BUFFERS];
+            for (int cb_idx = 0; cb_idx < n_commit_now; ++cb_idx) {
+                batch[cb_idx] = ctx->cmd_bufs[cb_idx].obj;
+            }
+            ggml_metal_cmd_buf_commit_n(ctx->dev, batch, (size_t) n_commit_now, true);
+            ctx->cmd_buf_last = ctx->cmd_bufs[n_commit_now - 1].obj;
+        }
 
-        // enter here only when capturing in order to wait for all computation to finish
-        // otherwise, we leave the graph to compute asynchronously
-        if (use_capture && ctx->capture_started) {
+        // wait for completion when capturing or when abort polling is active with uncommitted buffers
+        if ((use_capture && ctx->capture_started) || (ctx->abort_callback != NULL && n_cb > 2)) {
             enum ggml_status res = GGML_STATUS_SUCCESS;
 
-            // wait for completion and check status of each command buffer
-            // needed to detect if the device ran out-of-memory for example (#1881)
-            {
-                id<MTLCommandBuffer> cmd_buf = ctx->cmd_bufs[n_cb].obj;
-                [cmd_buf waitUntilCompleted];
-
-                MTLCommandBufferStatus status = [cmd_buf status];
-                if (status != MTLCommandBufferStatusCompleted) {
-                    GGML_LOG_INFO("%s: command buffer %d failed with status %lu\n", __func__, n_cb, status);
-                    if (status == MTLCommandBufferStatusError) {
-                        GGML_LOG_INFO("error: %s\n", [[cmd_buf error].localizedDescription UTF8String]);
-                    }
-
-                    res = GGML_STATUS_FAILED;
-                }
+            if (!ggml_metal_cmd_buf_wait(ctx->cmd_bufs[n_cb].obj)) {
+                GGML_LOG_ERROR("%s: command buffer %d failed\n", __func__, n_cb);
+                res = GGML_STATUS_FAILED;
             }
 
             for (int i = 0; i < n_cb && res == GGML_STATUS_SUCCESS; ++i) {
-                id<MTLCommandBuffer> cmd_buf = ctx->cmd_bufs[i].obj;
-                [cmd_buf waitUntilCompleted];
-
-                MTLCommandBufferStatus status = [cmd_buf status];
-                if (status != MTLCommandBufferStatusCompleted) {
-                    GGML_LOG_INFO("%s: command buffer %d failed with status %lu\n", __func__, i, status);
-                    if (status == MTLCommandBufferStatusError) {
-                        GGML_LOG_INFO("error: %s\n", [[cmd_buf error].localizedDescription UTF8String]);
-                    }
+                ggml_metal_cmd_buf_t cmd_buf = ctx->cmd_bufs[i].obj;
+                if (!ggml_metal_cmd_buf_wait(cmd_buf)) {
+                    GGML_LOG_ERROR("%s: command buffer %d failed\n", __func__, i);
                     res = GGML_STATUS_FAILED;
                     break;
                 }
 
-                id<MTLCommandBuffer> next_buffer = (i + 1 < n_cb ? ctx->cmd_bufs[i + 1].obj : nil);
-                if (!next_buffer) {
-                    continue;
-                }
-
-                const bool next_queued = ([next_buffer status] != MTLCommandBufferStatusNotEnqueued);
-                if (next_queued) {
+                ggml_metal_cmd_buf_t next_buffer = (i + 1 < n_cb ? ctx->cmd_bufs[i + 1].obj : NULL);
+                if (!next_buffer || ggml_metal_cmd_buf_is_committed(next_buffer)) {
                     continue;
                 }
 
                 if (ctx->abort_callback && ctx->abort_callback(ctx->abort_callback_data)) {
-                    GGML_LOG_INFO("%s: command buffer %d aborted", __func__, i);
+                    GGML_LOG_INFO("%s: command buffer %d aborted\n", __func__, i);
                     res = GGML_STATUS_ABORTED;
                     break;
                 }
 
-                [next_buffer commit];
+                ggml_metal_cmd_buf_commit(ctx->dev, next_buffer, true);
+                ctx->cmd_buf_last = next_buffer;
             }
 
-            [ctx->capture_scope endScope];
-            [[MTLCaptureManager sharedCaptureManager] stopCapture];
+            if (use_capture && ctx->capture_started) {
+                [ctx->capture_scope endScope];
+                [[MTLCaptureManager sharedCaptureManager] stopCapture];
 
-            [ctx->capture_scope release];
-            ctx->capture_scope = nil;
+                [ctx->capture_scope release];
+                ctx->capture_scope = nil;
 
-            ctx->capture_started = false;
+                ctx->capture_started = false;
+            }
 
             if (res != GGML_STATUS_SUCCESS) {
                 return res;
@@ -727,45 +641,29 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
 }
 
 void ggml_metal_graph_optimize(ggml_metal_t ctx, struct ggml_cgraph * gf) {
-    //const int64_t t_start = ggml_time_us();
-
     if (ctx->use_graph_optimize) {
         ggml_graph_optimize(gf);
     }
-
-    //printf("%s: graph optimize took %.3f ms\n", __func__, (ggml_time_us() - t_start) / 1000.0);
 }
 
 void ggml_metal_event_record(ggml_metal_t ctx, ggml_metal_event_t ev) {
-    @autoreleasepool {
-        id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
-        id<MTLCommandBuffer> cmd_buf = [queue commandBuffer];
+    ggml_metal_cmd_buf_t cmd_buf = ggml_metal_cmd_buf_init(ctx->dev);
+    ggml_metal_event_encode_signal(ev, cmd_buf);
+    ggml_metal_cmd_buf_end(cmd_buf);
+    ggml_metal_cmd_buf_commit(ctx->dev, cmd_buf, true);
 
-        ggml_metal_event_encode_signal(ev, cmd_buf);
-
-        [cmd_buf commit];
-
-        [ctx->cmd_bufs_ext addObject:cmd_buf];
-        ctx->cmd_buf_last = cmd_buf;
-
-        [cmd_buf retain];
-    }
+    ggml_metal_ctx_add_cmd_buf_ext(ctx, cmd_buf);
+    ctx->cmd_buf_last = cmd_buf;
 }
 
 void ggml_metal_event_wait(ggml_metal_t ctx, ggml_metal_event_t ev) {
-    @autoreleasepool {
-        id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
-        id<MTLCommandBuffer> cmd_buf = [queue commandBuffer];
+    ggml_metal_cmd_buf_t cmd_buf = ggml_metal_cmd_buf_init(ctx->dev);
+    ggml_metal_event_encode_wait(ev, cmd_buf);
+    ggml_metal_cmd_buf_end(cmd_buf);
+    ggml_metal_cmd_buf_commit(ctx->dev, cmd_buf, true);
 
-        ggml_metal_event_encode_wait(ev, cmd_buf);
-
-        [cmd_buf commit];
-
-        [ctx->cmd_bufs_ext addObject:cmd_buf];
-        ctx->cmd_buf_last = cmd_buf;
-
-        [cmd_buf retain];
-    }
+    ggml_metal_ctx_add_cmd_buf_ext(ctx, cmd_buf);
+    ctx->cmd_buf_last = cmd_buf;
 }
 
 ggml_metal_event_t ggml_metal_get_ev_cpy(ggml_metal_t ctx) {
@@ -803,7 +701,7 @@ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
             idx_end   = ctx->cb_start[cb_idx + 1];
         }
 
-        id<MTLCommandBuffer> cmd_buf = ctx->cmd_bufs[cb_idx].obj;
+        ggml_metal_cmd_buf_t cmd_buf = ctx->cmd_bufs[cb_idx].obj;
 
         ggml_metal_op_t ctx_op = ggml_metal_op_init(
             ctx->dev,
@@ -827,9 +725,7 @@ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
 
         ggml_metal_op_free(ctx_op);
 
-        if (cb_idx < 2 || ctx->abort_callback == NULL) {
-            [cmd_buf commit];
-        }
+        ggml_metal_cmd_buf_end(cmd_buf);
     });
 }
 

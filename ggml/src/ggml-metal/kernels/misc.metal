@@ -694,7 +694,8 @@ template [[host_name("kernel_fwht_f16_2048")]] kernel kernel_fwht_f16_t kernel_f
 template [[host_name("kernel_fwht_f16_4096")]] kernel kernel_fwht_f16_t kernel_fwht_tg<4096, GGML_METAL_FWHT_TG_NT, half>;
 template [[host_name("kernel_fwht_f16_8192")]] kernel kernel_fwht_f16_t kernel_fwht_tg<8192, GGML_METAL_FWHT_TG_NT, half>;
 
-constant int FC_dsv4_hc_n_hc [[function_constant(FC_DSV4_HC + 0)]];
+constant int  FC_dsv4_hc_n_hc     [[function_constant(FC_DSV4_HC + 0)]];
+constant bool FC_dsv4_hc_post_sig [[function_constant(FC_DSV4_HC + 1)]];
 
 kernel void kernel_dsv4_hc_comb_f32(
         constant ggml_metal_kargs_dsv4_hc_comb & args,
@@ -812,6 +813,34 @@ kernel void kernel_dsv4_hc_pre_gated_f32(
     *(device float *) (dst + i0*args.nb_d0 + it*args.nb_d1) = args.scale*result;
 }
 
+kernel void kernel_dsv4_hc_pre_gated_f32_4(
+        constant ggml_metal_kargs_dsv4_hc_pre & args,
+        device const char * x,
+        device const char * gate,
+        device       char * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const int it = tgpig.y;
+    const int i0 = ((int) tgpig.x*ntg.y + sgitg)*32 + tiisg;
+
+    if (i0 >= args.n_embd) {
+        return;
+    }
+
+    device const char * xb = x    + (uint64_t) i0*sizeof(float4) + it*args.nb_x2;
+    device const char * gb = gate + (uint64_t) i0*sizeof(float4) + it*args.nb_w2;
+    float4 result = float4(0.0f);
+    FOR_UNROLL (int ih = 0; ih < FC_dsv4_hc_n_hc; ++ih) {
+        const float4 g  = float4(1.0f)/(float4(1.0f) + exp(-*(device const float4 *) (gb + ih*args.nb_w1)));
+        const float4 xv = *(device const float4 *) (xb + ih*args.nb_x1);
+        result = fma(xv, g, result);
+    }
+
+    *(device float4 *) (dst + (uint64_t) i0*sizeof(float4) + it*args.nb_d1) = args.scale*result;
+}
+
 kernel void kernel_dsv4_hc_post_nocomb_f32(
         constant ggml_metal_kargs_dsv4_hc_post & args,
         device const char * x,
@@ -830,6 +859,9 @@ kernel void kernel_dsv4_hc_post_nocomb_f32(
     float post_lane = 0.0f;
     if (tiisg < hc) {
         post_lane = *(device const float *) (post + tiisg*args.nb_p0 + it*args.nb_p1);
+        if (FC_dsv4_hc_post_sig) {
+            post_lane = args.post_scale / (1.0f + exp(-post_lane));
+        }
     }
 
     float post_reg[hc];
@@ -846,6 +878,47 @@ kernel void kernel_dsv4_hc_post_nocomb_f32(
     FOR_UNROLL (ushort idst = 0; idst < hc; ++idst) {
         const float rv = *(device const float *) (rb + idst*args.nb_r1);
         *(device float *) (dst + i0*args.nb_d0 + idst*args.nb_d1 + it*args.nb_d2) = xv*post_reg[idst] + rv;
+    }
+}
+
+kernel void kernel_dsv4_hc_post_nocomb_f32_4(
+        constant ggml_metal_kargs_dsv4_hc_post & args,
+        device const char * x,
+        device const char * residual,
+        device const char * post,
+        device       char * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    constexpr ushort hc = 4;
+
+    const int it = tgpig.y;
+    const int i0 = ((int) tgpig.x*ntg.y + sgitg)*32 + tiisg;
+
+    float post_lane = 0.0f;
+    if (tiisg < hc) {
+        post_lane = *(device const float *) (post + tiisg*args.nb_p0 + it*args.nb_p1);
+        if (FC_dsv4_hc_post_sig) {
+            post_lane = args.post_scale / (1.0f + exp(-post_lane));
+        }
+    }
+
+    float post_reg[hc];
+    FOR_UNROLL (ushort idst = 0; idst < hc; ++idst) {
+        post_reg[idst] = simd_shuffle(post_lane, idst);
+    }
+
+    if (i0 >= args.n_embd) {
+        return;
+    }
+
+    const float4 xv = *(device const float4 *) (x + (uint64_t) i0*sizeof(float4) + it*args.nb_x1);
+    device const char * rb = residual + (uint64_t) i0*sizeof(float4) + it*args.nb_r2;
+    device       char * db = dst      + (uint64_t) i0*sizeof(float4) + it*args.nb_d2;
+    FOR_UNROLL (ushort idst = 0; idst < hc; ++idst) {
+        const float4 rv = *(device const float4 *) (rb + idst*args.nb_r1);
+        *(device float4 *) (db + idst*args.nb_d1) = fma(xv, post_reg[idst], rv);
     }
 }
 

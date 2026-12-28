@@ -7,8 +7,9 @@ extern "C" {
 #endif
 
 struct ggml_metal_buffer_id {
-    void * metal; // id<MTLBuffer>
-    size_t offs;
+    void *   metal; // id<MTLBuffer>
+    size_t   offs;
+    uint64_t gpu_addr;
 };
 
 typedef struct ggml_metal_device * ggml_metal_device_t;
@@ -61,13 +62,58 @@ struct ggml_metal_pipeline_with_params {
 int ggml_metal_pipeline_max_theads_per_threadgroup(struct ggml_metal_pipeline_with_params pipeline);
 
 //
-// MTLCommandBuffer wrapper
+// MTL4CommandBuffer wrapper
 //
 
-typedef void * ggml_metal_cmd_buf_t;
+typedef struct ggml_metal_cmd_buf * ggml_metal_cmd_buf_t;
+
+ggml_metal_cmd_buf_t ggml_metal_cmd_buf_init  (ggml_metal_device_t dev);
+void                 ggml_metal_cmd_buf_end   (ggml_metal_cmd_buf_t cmd_buf);
+void                 ggml_metal_cmd_buf_commit(ggml_metal_device_t dev, ggml_metal_cmd_buf_t cmd_buf, bool with_feedback);
+void                 ggml_metal_cmd_buf_commit_n(ggml_metal_device_t dev, ggml_metal_cmd_buf_t * cmd_bufs, size_t count, bool with_feedback);
+bool                 ggml_metal_cmd_buf_wait  (ggml_metal_cmd_buf_t cmd_buf);
+bool                 ggml_metal_cmd_buf_is_committed(ggml_metal_cmd_buf_t cmd_buf);
+void                 ggml_metal_cmd_buf_free  (ggml_metal_cmd_buf_t cmd_buf);
+void *               ggml_metal_cmd_buf_get_obj(ggml_metal_cmd_buf_t cmd_buf); // id<MTL4CommandBuffer>
+
+void ggml_metal_cmd_buf_blit_copy(
+        ggml_metal_cmd_buf_t cmd_buf,
+        void * src_metal, size_t src_offs,
+        void * dst_metal, size_t dst_offs,
+        size_t size);
+
+void ggml_metal_cmd_buf_blit_fill(
+        ggml_metal_cmd_buf_t cmd_buf,
+        void * dst_metal, size_t dst_offs,
+        size_t size, uint8_t value);
 
 //
-// MTLComputeCommandEncoder wrapper
+// MTLTensor wrapper (Metal 4 inline ML & ML pass tensor resource)
+//
+
+typedef struct ggml_metal_tensor * ggml_metal_tensor_t;
+
+ggml_metal_tensor_t ggml_metal_tensor_init(
+        ggml_metal_device_t dev,
+        enum ggml_type type,
+        const int64_t * dims,
+        size_t rank,
+        bool for_ml);
+
+ggml_metal_tensor_t ggml_metal_tensor_init_from_buffer(
+        ggml_metal_device_t dev,
+        struct ggml_metal_buffer_id buffer,
+        enum ggml_type type,
+        const int64_t * dims,
+        const int64_t * strides,
+        size_t rank,
+        bool for_ml);
+
+void   ggml_metal_tensor_free(ggml_metal_tensor_t tensor);
+void * ggml_metal_tensor_get_obj(ggml_metal_tensor_t tensor); // id<MTLTensor>
+
+//
+// MTL4ComputeCommandEncoder wrapper
 //
 
 typedef struct ggml_metal_encoder * ggml_metal_encoder_t;
@@ -82,14 +128,61 @@ void ggml_metal_encoder_set_pipeline(ggml_metal_encoder_t encoder, struct ggml_m
 
 void ggml_metal_encoder_set_bytes (ggml_metal_encoder_t encoder, void * data, size_t size, int idx);
 void ggml_metal_encoder_set_buffer(ggml_metal_encoder_t encoder, struct ggml_metal_buffer_id buffer, int idx);
+void ggml_metal_encoder_set_tensor(ggml_metal_encoder_t encoder, ggml_metal_tensor_t tensor, int idx);
 
 void ggml_metal_encoder_set_threadgroup_memory_size(ggml_metal_encoder_t encoder, size_t size, int idx);
 
 void ggml_metal_encoder_dispatch_threadgroups(ggml_metal_encoder_t encoder, int tg0, int tg1, int tg2, int tptg0, int tptg1, int tptg2);
 
+void ggml_metal_encoder_copy_tensor(
+        ggml_metal_encoder_t encoder,
+        ggml_metal_tensor_t src, const int64_t * src_origin, const int64_t * src_dims,
+        ggml_metal_tensor_t dst, const int64_t * dst_origin, const int64_t * dst_dims,
+        size_t rank);
+
 void ggml_metal_encoder_memory_barrier(ggml_metal_encoder_t encoder);
 
 void ggml_metal_encoder_end_encoding(ggml_metal_encoder_t encoder);
+
+//
+// MTL4MachineLearningPipelineState & MTL4MachineLearningCommandEncoder wrappers
+//
+
+typedef struct ggml_metal_ml_pipeline * ggml_metal_ml_pipeline_t;
+
+ggml_metal_ml_pipeline_t ggml_metal_ml_pipeline_init_from_library(
+        ggml_metal_device_t dev,
+        void * mtl_library,
+        const char * func_name,
+        const int64_t * const * input_dims,
+        const size_t * input_ranks,
+        size_t n_inputs);
+
+ggml_metal_ml_pipeline_t ggml_metal_ml_pipeline_init_from_url(
+        ggml_metal_device_t dev,
+        const char * path,
+        const char * func_name,
+        const int64_t * const * input_dims,
+        const size_t * input_ranks,
+        size_t n_inputs);
+
+void   ggml_metal_ml_pipeline_free(ggml_metal_ml_pipeline_t ml_ppl);
+size_t ggml_metal_ml_pipeline_intermediates_heap_size(ggml_metal_ml_pipeline_t ml_ppl);
+
+typedef struct ggml_metal_ml_encoder * ggml_metal_ml_encoder_t;
+
+ggml_metal_ml_encoder_t ggml_metal_ml_encoder_init(ggml_metal_cmd_buf_t cmd_buf);
+void ggml_metal_ml_encoder_free(ggml_metal_ml_encoder_t encoder);
+
+void ggml_metal_ml_encoder_debug_group_push(ggml_metal_ml_encoder_t encoder, const char * name);
+void ggml_metal_ml_encoder_debug_group_pop (ggml_metal_ml_encoder_t encoder);
+
+void ggml_metal_ml_encoder_set_pipeline(ggml_metal_ml_encoder_t encoder, ggml_metal_ml_pipeline_t pipeline);
+void ggml_metal_ml_encoder_set_tensor  (ggml_metal_ml_encoder_t encoder, ggml_metal_tensor_t tensor, int idx);
+void ggml_metal_ml_encoder_set_buffer  (ggml_metal_ml_encoder_t encoder, struct ggml_metal_buffer_id buffer, int idx);
+void ggml_metal_ml_encoder_dispatch_network(ggml_metal_ml_encoder_t encoder, ggml_metal_ml_pipeline_t pipeline);
+void ggml_metal_ml_encoder_barrier(ggml_metal_ml_encoder_t encoder);
+void ggml_metal_ml_encoder_end_encoding(ggml_metal_ml_encoder_t encoder);
 
 //
 // MTLLibrary wrapper
@@ -128,7 +221,9 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_tri      
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_soft_max          (ggml_metal_library_t lib, const struct ggml_tensor * op);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lightning_indexer (ggml_metal_library_t lib, const struct ggml_tensor * op);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_mask        (ggml_metal_library_t lib, const struct ggml_tensor * op, bool fill, bool has_score, bool has_blocks, bool has_extra, bool vec);
-struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc           (ggml_metal_library_t lib, const struct ggml_tensor * op);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc           (ggml_metal_library_t lib, const struct ggml_tensor * op, bool post_sig, bool use_vec4);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gdn_gate          (ggml_metal_library_t lib);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_sigmoid_mul       (ggml_metal_library_t lib, bool use_add, bool use_cb, bool use_vec4);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv          (ggml_metal_library_t lib, const struct ggml_tensor * op, int32_t nc, bool use_silu);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv_batched  (ggml_metal_library_t lib, const struct ggml_tensor * op, int ssm_conv_bs, int32_t nc, bool use_silu);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_scan          (ggml_metal_library_t lib, const struct ggml_tensor * op, bool tail);
@@ -140,7 +235,8 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_ex
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma        (ggml_metal_library_t lib, const struct ggml_tensor * op, int nsg, int nt, int rt, bool add);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma_auto   (ggml_metal_library_t lib, const struct ggml_tensor * op, bool add);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm            (ggml_metal_library_t lib, const struct ggml_tensor * op);
-struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv            (ggml_metal_library_t lib, const struct ggml_tensor * op);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv            (ggml_metal_library_t lib, const struct ggml_tensor * op, bool use_scale, bool use_silu);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_swiglu     (ggml_metal_library_t lib, const struct ggml_tensor * op, bool is_id);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_map0    (ggml_metal_library_t lib, int ne02, int ne20);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_zero    (ggml_metal_library_t lib);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id         (ggml_metal_library_t lib, const struct ggml_tensor * op);
@@ -333,13 +429,17 @@ void ggml_metal_device_free(ggml_metal_device_t dev);
 
 ggml_metal_device_t ggml_metal_device_get(int device, int n_devices);
 
-void * ggml_metal_device_get_obj  (ggml_metal_device_t dev); // id<MTLDevice>
-void * ggml_metal_device_get_queue(ggml_metal_device_t dev); // id<MTLCommandQueue>
+void * ggml_metal_device_get_obj     (ggml_metal_device_t dev); // id<MTLDevice>
+void * ggml_metal_device_get_queue   (ggml_metal_device_t dev); // id<MTL4CommandQueue>
+void * ggml_metal_device_get_compiler(ggml_metal_device_t dev); // id<MTL4Compiler>
 
 ggml_metal_library_t ggml_metal_device_get_library(ggml_metal_device_t dev);
 
 void ggml_metal_device_rsets_add(ggml_metal_device_t dev, ggml_metal_rset_t rset);
 void ggml_metal_device_rsets_rm (ggml_metal_device_t dev, ggml_metal_rset_t rset);
+
+void ggml_metal_device_rset_add_alloc(ggml_metal_device_t dev, void * alloc); // id<MTLAllocation>
+void ggml_metal_device_rset_rm_alloc (ggml_metal_device_t dev, void * alloc); // id<MTLAllocation>
 
 void ggml_metal_device_rsets_keep_alive(ggml_metal_device_t dev);
 

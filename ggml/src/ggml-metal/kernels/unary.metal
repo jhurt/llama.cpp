@@ -1,7 +1,9 @@
 #include "common.h"
 
-constant short FC_unary_op [[function_constant(FC_UNARY + 0)]];
-constant bool  FC_unary_cnt[[function_constant(FC_UNARY + 1)]];
+constant short FC_unary_op       [[function_constant(FC_UNARY + 0)]];
+constant bool  FC_unary_cnt      [[function_constant(FC_UNARY + 1)]];
+constant bool  FC_sigmoid_mul_add[[function_constant(FC_UNARY + 2)]];
+constant bool  FC_sigmoid_mul_cb [[function_constant(FC_UNARY + 3)]];
 
 template <typename T, typename U>
 inline constexpr T ggml_metal_unary_cast(U x) {
@@ -465,3 +467,76 @@ typedef decltype(kernel_geglu_quick<float>) kernel_geglu_quick_t;
 
 template [[host_name("kernel_geglu_quick_f32")]] kernel kernel_geglu_quick_t kernel_geglu_quick<float>;
 template [[host_name("kernel_geglu_quick_f16")]] kernel kernel_geglu_quick_t kernel_geglu_quick<half>;
+
+kernel void kernel_gdn_gate_f32(
+        constant ggml_metal_kargs_gdn_gate & args,
+        device const char * src_alpha,
+        device const char * src_dt,
+        device const char * src_a,
+        device       char * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const int i3 = tgpig.z;
+    const int i2 = tgpig.y;
+    const int i1 = tgpig.x;
+
+    device const float * alpha = (device const float *) (src_alpha + i3*args.nb03 + i2*args.nb02 + i1*args.nb01);
+    device const float * dt    = (device const float *) (src_dt    + (i3%args.ne13)*args.nb13 + (i2%args.ne12)*args.nb12 + (i1%args.ne11)*args.nb11);
+    device const float * a     = (device const float *) (src_a     + (i3%args.ne23)*args.nb23 + (i2%args.ne22)*args.nb22 + (i1%args.ne21)*args.nb21);
+    device       float * out   = (device       float *) (dst       + i3*args.nb3  + i2*args.nb2  + i1*args.nb1);
+
+    for (int i0 = tpitg.x; i0 < args.ne0; i0 += ntg.x) {
+        const float x = alpha[i0] + dt[i0];
+        const float s = x > 20.0f ? x : log(1.0f + exp(x));
+        out[i0] = s * a[i0];
+    }
+}
+
+template <typename T>
+kernel void kernel_sigmoid_mul_impl(
+        constant ggml_metal_kargs_sigmoid_mul & args,
+        device const char * src_x,
+        device const char * src_g,
+        device const char * src_r,
+        device       char * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const int i3 = tgpig.z;
+    const int i2 = tgpig.y;
+    const int k0 = tgpig.x / args.ne1;
+    const int i1 = tgpig.x - k0 * args.ne1;
+    const int i0 = k0 * ntg.x + tpitg.x;
+
+    if (i0 >= args.ne0) {
+        return;
+    }
+
+    device const T * x = (device const T *) (src_x + i3*args.nb03 + i2*args.nb02 + i1*args.nb01);
+    device       T * y = (device       T *) (dst   + i3*args.nb3  + i2*args.nb2  + i1*args.nb1);
+
+    device const char * gp = src_g + (i3%args.ng3)*args.nbg3 + (i2%args.ng2)*args.nbg2 + (i1%args.ng1)*args.nbg1;
+
+    T g;
+    if (FC_sigmoid_mul_cb) {
+        const float gs = *(device const float *) gp;
+        g = T(1.0f / (1.0f + exp(-gs)));
+    } else {
+        const T gv = ((device const T *) gp)[i0];
+        g = T(1.0f) / (T(1.0f) + exp(-gv));
+    }
+
+    T res = x[i0] * g;
+    if (FC_sigmoid_mul_add) {
+        device const T * r = (device const T *) (src_r + i3*args.nbr3 + i2*args.nbr2 + i1*args.nbr1);
+        res += r[i0];
+    }
+
+    y[i0] = res;
+}
+
+typedef decltype(kernel_sigmoid_mul_impl<float>) kernel_sigmoid_mul_t;
+
+template [[host_name("kernel_sigmoid_mul_f32")]]   kernel kernel_sigmoid_mul_t kernel_sigmoid_mul_impl<float>;
+template [[host_name("kernel_sigmoid_mul_f32_4")]] kernel kernel_sigmoid_mul_t kernel_sigmoid_mul_impl<float4>;
